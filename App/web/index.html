@@ -231,7 +231,7 @@
         <div class="editor-field-slot" id="new-client-source-slot"></div>
         <label class="field field-half"><span>SN <b id="case-required">*</b><small id="case-optional" hidden>Optional</small></span><input name="case_id" required maxlength="100" placeholder="e.g. 4018"><small id="case-id-hint"></small></label>
         </div></section>
-        <label class="field"><span>Company name <b class="client-intake-label">*</b></span><textarea name="supplier" rows="1" maxlength="500" autocomplete="organization" placeholder="Enter the company name"></textarea></label>
+        <label class="field"><span>Company name <b class="client-intake-label" id="new-company-required">*</b></span><textarea name="supplier" rows="1" maxlength="500" autocomplete="organization" placeholder="Enter the company name"></textarea><small id="medical-company-hint" hidden>Filled from the Medical template.</small></label>
         <label class="field field-half"><span>City / site <small class="client-intake-label">Optional</small></span><textarea name="location" rows="1" maxlength="500" placeholder="Enter the location"></textarea></label>
         <label class="field field-half"><span>Date material was received <small class="client-intake-label">Optional</small></span><input name="inward_date" type="text" data-date-input="true" inputmode="numeric" placeholder="DD/MM/YY"></label>
         <div id="edit-scope-field" hidden><input type="hidden" name="edit_scope" value="certificate_only"><small id="edit-scope-hint"></small></div>
@@ -258,8 +258,16 @@
         <div class="form-grid">
           <div class="editor-field-slot" id="new-client-reference-slot"></div>
           <label class="field field-half"><span>Comments</span><textarea name="comments" rows="3" maxlength="1000"></textarea></label>
-          <label class="field field-half"><span>Transporter / vehicle details</span><textarea name="transporter_details" rows="1" maxlength="1000"></textarea></label>
-          <label class="field field-half"><span>Docket no. / vehicle no.</span><textarea name="docket_vehicle_no" rows="1" maxlength="500"></textarea></label>
+          <div class="field field-half transport-field">
+            <label for="transporter_details">Transporter / vehicle details</label>
+            <textarea id="transporter_details" name="transporter_details" rows="1" maxlength="1000" autocomplete="off" aria-autocomplete="list" aria-controls="transporter_details-suggestions"></textarea>
+            <ul id="transporter_details-suggestions" class="transport-suggestions" role="listbox" aria-label="Saved transporter details" hidden></ul>
+          </div>
+          <div class="field field-half transport-field">
+            <label for="docket_vehicle_no">Docket no. / vehicle no.</label>
+            <textarea id="docket_vehicle_no" name="docket_vehicle_no" rows="1" maxlength="500" autocomplete="off" aria-autocomplete="list" aria-controls="docket_vehicle_no-suggestions"></textarea>
+            <ul id="docket_vehicle_no-suggestions" class="transport-suggestions" role="listbox" aria-label="Saved docket or vehicle numbers" hidden></ul>
+          </div>
           <label class="field field-half"><span>Weight slip / scale weight</span><textarea name="weight_slip_scale" rows="1" maxlength="500"></textarea></label>
         </div>
       </section>

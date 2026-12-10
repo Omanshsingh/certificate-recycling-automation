@@ -1,4 +1,5 @@
 """Display-only Excel date and alignment changes preserve underlying records."""
+from contextlib import closing
 from copy import copy
 from datetime import datetime
 from io import BytesIO
@@ -105,6 +106,7 @@ class RegisterPresentationTests(unittest.TestCase):
         sheet['C2'] = 'Short client name'
         sheet['C2'].alignment = Alignment(wrap_text=True)
         sheet.column_dimensions['C'].width = 28
+        sheet.column_dimensions['B'].width = 16
         sheet['J2'] = 'Generated Externally'
         sheet['J2'].alignment = Alignment(wrap_text=True)
         sheet.column_dimensions['J'].width = 13
@@ -143,6 +145,7 @@ class RegisterPresentationTests(unittest.TestCase):
         sheet['C2'] = 'First line\nSecond line\nThird line'
         sheet['C2'].alignment = Alignment(wrap_text=True)
         sheet.column_dimensions['C'].width = 24
+        sheet.column_dimensions['J'].width = 22
         for row in (2, 3):
             sheet.row_dimensions[row].height = 70
         buffer = BytesIO()
@@ -150,7 +153,8 @@ class RegisterPresentationTests(unittest.TestCase):
         book.close()
         fitted = normalize_register_presentation(buffer.getvalue(), fit_inward=('Sheet', '1'))
         book = load_workbook(BytesIO(fitted))
-        self.assertGreaterEqual(sum(book.active.row_dimensions[row].height for row in (2, 3)), 45)
+        self.assertGreaterEqual(sum(book.active.row_dimensions[row].height or book.active.sheet_format.defaultRowHeight
+                                    for row in (2, 3)), 45)
         book.active['C2'] = 'Company'
         buffer = BytesIO()
         book.save(buffer)
@@ -160,6 +164,42 @@ class RegisterPresentationTests(unittest.TestCase):
         self.addCleanup(resized.close)
         self.assertIn('C2:C3', resized.active.merged_cells)
         self.assertTrue(all(resized.active.row_dimensions[row].height is None for row in (2, 3)))
+
+    def test_refresh_and_single_inward_save_enable_wrap_across_the_register(self):
+        book = load_workbook(BytesIO(self.source()))
+        sheet = book.active
+        sheet['C2'] = 'Supplier name spanning several lines in the narrow register column'
+        sheet['C2'].alignment = Alignment(vertical='top', shrink_to_fit=True)
+        sheet['E3'] = 'Printer with a long asset description'
+        sheet['E3'].alignment = Alignment(shrink_to_fit=True)
+        sheet['F3'] = 5
+        sheet.append([2, None, 'Another supplier', None, 'Monitor'])
+        sheet.merge_cells('C2:C3')
+        sheet.column_dimensions['C'].width = 12
+        sheet.column_dimensions['E'].width = 12
+        buffer = BytesIO()
+        book.save(buffer)
+        book.close()
+        source = buffer.getvalue()
+        for options in ({'wrap_only': True, 'fit_register': True},
+                        {'wrap_only': True, 'fit_inward': ('Sheet', '1')},
+                        {'fit_inward': ('Sheet', '1')}):
+            with self.subTest(options=options):
+                updated = normalize_register_presentation(source, **options)
+                with closing(load_workbook(BytesIO(updated))) as result:
+                    sheet = result.active
+                    self.assertTrue(sheet['C2'].alignment.wrap_text)
+                    self.assertFalse(sheet['C2'].alignment.shrink_to_fit)
+                    self.assertTrue(sheet['E3'].alignment.wrap_text)
+                    self.assertFalse(sheet['E3'].alignment.shrink_to_fit)
+                    self.assertTrue(sheet['J2'].alignment.wrap_text)
+                    self.assertIn('C2:C3', sheet.merged_cells)
+                    self.assertGreater(sum(sheet.row_dimensions[row].height for row in (2, 3)), 30)
+                    self.assertEqual(sheet['F2'].value, '=2+3')
+                    self.assertEqual(bool(sheet['C4'].alignment.wrap_text), options.get('fit_register', False))
+                    if options.get('fit_register'):
+                        self.assertTrue(all(cell.alignment.wrap_text for cell in sheet[1]))
+                    self.assertEqual(normalize_register_presentation(updated, **options), updated)
 
 
 if __name__=='__main__':unittest.main()

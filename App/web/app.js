@@ -2937,6 +2937,13 @@ function renderTemplateEditor() {
   const id = form.elements.namedItem('certificate_type').value;
   const spec = app.templates.find(template => template.id === id);
   const supplier = form.elements.namedItem('supplier');
+  if (app.editor.newEntry && id === 'siemens') {
+    app.editor.supplierBeforeMedical ??= supplier.value;
+    supplier.value = spec?.default_company || '';
+  } else if (Object.hasOwn(app.editor, 'supplierBeforeMedical')) {
+    supplier.value = app.editor.supplierBeforeMedical;
+    delete app.editor.supplierBeforeMedical;
+  }
   if (!app.editor.existing && !app.editor.newEntry && !app.editor.touched.has('supplier') && (!supplier.value || supplier.value === app.editor.autoCompany)) {
     supplier.value = spec?.default_company || '';
     app.editor.autoCompany = supplier.value;
@@ -3373,7 +3380,7 @@ function updateSourceControls() {
   form.elements.namedItem('form6').required = canCreate && !manual && kind === 'standard' && (!app.editor?.existing || Boolean(app.editor?.firstGeneration));
   form.elements.namedItem('reference').required = canCreate && kind !== 'destruction' && !app.editor?.uploadRow;
   form.elements.namedItem('reference').disabled = canCreate && kind === 'destruction';
-  form.elements.namedItem('supplier').required = newEntry;
+  form.elements.namedItem('supplier').required = newEntry && kind !== 'siemens';
   $('#editor-reference-required').hidden = !form.elements.namedItem('reference').required;
   $('#certificate-number-label').textContent = kind === 'destruction' ? 'Certificate number (HDD)' : 'Certificate number (COD)';
   $('#case-required').hidden = manual;
@@ -3728,6 +3735,9 @@ function setEditorMode(editing = false) {
   if (app.editor) app.editor.editingDetails = Boolean(editing);
   const summaryVisible = summaryEditorVisible();
   const form = $('#details-form');
+  const newMedical = app.editor?.newEntry && form.elements.namedItem('certificate_type').value === 'siemens';
+  $('#new-company-required').hidden = Boolean(newMedical);
+  $('#medical-company-hint').hidden = !newMedical;
   updateSingleCodControls();
   $('#editor-fields').hidden = false;
   $('#editor-summary').hidden = !summaryVisible;
@@ -3753,6 +3763,7 @@ function setEditorMode(editing = false) {
     : 'Choose a template, enter the details, and preview your certificate.';
   for (const name of ['supplier', 'location', 'inward_date', 'form6', 'reference', 'cod_no', 'cod_date']) {
     form.elements.namedItem(name).readOnly = name === 'cod_no'
+      || (name === 'supplier' && Boolean(newMedical))
       || (name === 'cod_date' && (!app.editor?.issuedCertificate || Boolean(app.editor?.uploadRow)))
       || (first && !editing && ['supplier', 'location', 'inward_date', 'form6', 'reference'].includes(name));
   }
@@ -4559,7 +4570,9 @@ function detailsBody(form) {
   if (app.editor.template === 'destruction' && app.editor.destructionSource) details.destruction_source = app.editor.destructionSource;
   // Old certificates may contain a printed-name override. An explicit edit
   // to the company (or Standard location) must use the main fields instead.
-  if (app.editor.touched.has('supplier') || (app.editor.template === 'standard' && app.editor.touched.has('location'))) {
+  const newMedical = app.editor.newEntry && details.certificate_type === 'siemens';
+  if (!newMedical && (app.editor.touched.has('supplier')
+      || (app.editor.template === 'standard' && app.editor.touched.has('location')))) {
     details.certificate_fields.company_display = '';
   }
   const spec = app.templates.find(template => template.id === app.editor.template);
@@ -5372,6 +5385,79 @@ function renderEditorFollowup() {
   $('#editor-inward-details').hidden = !available;
 }
 
+function wireTransportSuggestions(field) {
+  const input = $(`#${field}`);
+  const list = $(`#${field}-suggestions`);
+  const normalize = value => value.trim().replace(/\s+/g, field === 'docket_vehicle_no' ? '' : ' ').toLowerCase();
+  let active = -1;
+
+  function close() {
+    list.hidden = true;
+    list.replaceChildren();
+    active = -1;
+    input.removeAttribute('aria-activedescendant');
+  }
+
+  function select(value) {
+    input.value = value;
+    input.dispatchEvent(new Event('input', {bubbles: true}));
+    close();
+  }
+
+  function show() {
+    close();
+    if (input.disabled || input.readOnly) return;
+    const query = normalize(input.value);
+    const matches = new Map();
+    for (const row of app.state.rows) {
+      const value = String(row[field] ?? row.raw_details?.[field] ?? '').trim();
+      const key = normalize(value);
+      if (key && key.includes(query) && value.length <= input.maxLength && !matches.has(key)) {
+        matches.set(key, value);
+      }
+    }
+    const options = [...matches].sort(([a], [b]) =>
+      Number(b.startsWith(query)) - Number(a.startsWith(query)) || a.localeCompare(b));
+    for (const [, value] of options.slice(0, 8)) {
+      const option = element('li', '', value);
+      option.id = `${list.id}-${list.children.length}`;
+      option.setAttribute('role', 'option');
+      option.setAttribute('aria-selected', 'false');
+      option.addEventListener('mousedown', event => event.preventDefault());
+      option.addEventListener('click', () => select(value));
+      list.append(option);
+    }
+    list.hidden = !list.children.length;
+    list.scrollTop = 0;
+  }
+
+  input.addEventListener('focus', show);
+  input.addEventListener('click', () => { if (list.hidden) show(); });
+  input.addEventListener('input', show);
+  input.addEventListener('blur', close);
+  input.addEventListener('keydown', event => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (list.hidden) show();
+      if (list.hidden) return;
+      event.preventDefault();
+      if (active >= 0) list.children[active].setAttribute('aria-selected', 'false');
+      const last = list.children.length - 1;
+      active = event.key === 'ArrowDown' ? Math.min(active + 1, last) : active < 0 ? last : Math.max(0, active - 1);
+      const option = list.children[active];
+      option.setAttribute('aria-selected', 'true');
+      input.setAttribute('aria-activedescendant', option.id);
+      option.scrollIntoView({block: 'nearest'});
+    } else if (event.key === 'Enter' && active >= 0) {
+      event.preventDefault();
+      select(list.children[active].textContent);
+    } else if (event.key === 'Escape' && !list.hidden) {
+      event.preventDefault();
+      close();
+    }
+  });
+}
+
 function inwardChanges(payload) {
   return fieldDifferences(app.editor?.excelBaseline || app.editor?.baseline, payload)
     .filter(change => Object.hasOwn(followupFields, change.key));
@@ -6097,6 +6183,7 @@ function wire() {
     invalidatePreview();
     schedulePreview();
   });
+  for (const field of ['transporter_details', 'docket_vehicle_no']) wireTransportSuggestions(field);
   $('#details-form').addEventListener('input', event => {
     if (event.target.id === 'primary-certificate-needed') return;
     if (event.target.name === 'certificate_type' && switchesLinkedCertificate(event.target.value)) return;
