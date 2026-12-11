@@ -1273,7 +1273,7 @@ def _add_status_conditional_formatting(sheet_xml, status_column, sn_column, dxf_
 def _add_alert_conditional_formatting(sheet_xml, *, sn_column, date_column,
                                       status_column, overdue_columns,
                                       date_attention_columns, overdue_dxf_id,
-                                      attention_dxf_id, row_limit, first_row=2):
+                                      attention_dxf_id, row_limit, first_row=2, legacy_source_column=None):
     """Show overdue and date-quality alerts in red beside the received date."""
     if not overdue_columns or not date_attention_columns:
         return sheet_xml
@@ -1396,8 +1396,14 @@ def _add_alert_conditional_formatting(sheet_xml, *, sn_column, date_column,
         f'SUBSTITUTE(UPPER(TRIM(${status_column}2))," ","")<>"N/A")'
     )
     managed_formulas = {overdue_formula, attention_formula, previous_formula, legacy_formula}
+    if legacy_source_column:
+        active = f'UPPER(TRIM(${legacy_source_column}2))<>"COMPLETED COD"'
+        overdue_formula = f'{overdue_formula[:-1]},{active})'
+        attention_formula = f'{attention_formula[:-1]},{active})'
+        managed_formulas.update((overdue_formula, attention_formula))
     if first_row != 2:
         move = lambda formula: re.sub(r'(\$[A-Z]+)2\b', lambda match: match[1] + str(first_row), formula)
+        managed_formulas.update(move(formula) for formula in tuple(managed_formulas))
         overdue_formula, attention_formula = move(overdue_formula), move(attention_formula)
         managed_formulas.update((overdue_formula, attention_formula))
 
@@ -1833,8 +1839,11 @@ class WorkbookSession:
             status_updates = []
             tracking_updates = []
             classified = []
+            excluded_rows = set(read_batches(BytesIO(prepared)).archived_rows) if 'legacy_cod_source' in cols else set()
             original_serials = {str(new).casefold(): str(old).casefold() for old, new in serial_changes.items()}
             for row_number in range(first_row, sheet.max_row + 1):
+                if row_number in excluded_rows:
+                    continue
                 cell = sheet.cell(row_number, cols["issued"] + 1)
                 if cell.data_type == "f" or (externally_protected(sheet) and cell.protection.locked):
                     continue
@@ -1926,6 +1935,8 @@ class WorkbookSession:
                 date_attention_columns=date_attention_columns,
                 overdue_dxf_id=red_dxf, attention_dxf_id=date_attention_dxf,
                 row_limit=row_limit, first_row=first_row,
+                legacy_source_column=(get_column_letter(cols['legacy_cod_source'] + 1)
+                                      if 'legacy_cod_source' in cols else None),
             )
             updated = prepared
             if updated_styles != styles_xml or updated_sheet != original_sheet_xml:

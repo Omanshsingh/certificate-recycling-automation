@@ -102,7 +102,7 @@ def compact_register_gaps(data, *, source_rows=None, book=None):
         occupied = {row for row, _ in _register_occupied_cells(sheet, xml)}
         client_cols = inward_client_columns(sheet, header, cols)
         blocks = dict(_inward_blocks(sheet, records))
-        locked_rows = set()
+        locked_rows = set(before.archived_rows)
         for area in sheet.merged_cells.ranges:
             if sheet.cell(area.min_row, area.min_col).value is None:
                 continue

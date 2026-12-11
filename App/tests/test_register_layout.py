@@ -15,7 +15,7 @@ from openpyxl.utils.cell import get_column_letter
 
 from certificate_core import cod_reservation_rows, read_batches
 from client_intake import stage_new_client
-from prepare_legacy_cod import prepare_legacy_register, remove_preautomation_rows
+from prepare_legacy_cod import prepare_legacy_register, restore_excel_history
 from register_rows import ensure_material_capacity
 from run_certificates import _reserved_sequences, run
 from workbook_store import (WorkbookSession, _sheet_member, add_tracking_column, sort_register_by_inward_date,
@@ -53,11 +53,23 @@ class RegisterLayoutTests(unittest.TestCase):
         batches = read_batches(BytesIO(prepared))
         self.assertEqual([(row['case_id'], row['issued'], row['reference']) for row in batches],
                          [('4', 'N/A', ''), ('5', 'Ready', '2026040013')])
-        self.assertEqual(batches.archived_rows, [])
+        self.assertEqual(batches.archived_rows, [2, 3])
         with closing(load_workbook(BytesIO(prepared))) as output:
             self.assertEqual(output.sheetnames, ['Plant 1'])
-            self.assertEqual(output.active.max_row, 3)
-            self.assertNotIn('Archive Client', [row[2] for row in output.active.values])
+            self.assertEqual(output.active['C2'].value, 'Archive Client')
+            self.assertEqual(output.active['T2'].value, 'Archived Completed')
+            self.assertEqual(output.active['J2'].value, '=SUM(H2:H3)')
+            self.assertTrue({'A2:A3', 'C2:C3'} <= {str(area) for area in output.active.merged_cells.ranges})
+        with closing(load_workbook(source)) as blank_history:
+            blank_history['Completed COD'].delete_rows(2, 2)
+            empty = BytesIO()
+            blank_history.save(empty)
+        working_only = prepare_legacy_register(empty, self.root)
+        restored = restore_excel_history(working_only, source)
+        self.assertEqual(read_batches(BytesIO(restored)).archived_rows, [2, 3])
+        with closing(load_workbook(BytesIO(restored))) as output:
+            self.assertEqual(output.active['C2'].value, 'Archive Client')
+            self.assertEqual(output.active['C5'].value, 'Pending Client')
 
     def test_single_sheet_mis_keeps_archived_rows_out_of_the_queue(self):
         from datetime import date
@@ -94,12 +106,6 @@ class RegisterLayoutTests(unittest.TestCase):
         self.assertTrue(report['scan_complete'])
         self.assertEqual(report['observed_sources'], ['plant1'])
         self.assertEqual([row['sn'] for row in report['rows']], ['7', '8'])
-        cleaned = remove_preautomation_rows(stream.getvalue())
-        self.assertEqual([row['case_id'] for row in read_batches(BytesIO(cleaned))], ['7', '8'])
-        with closing(load_workbook(BytesIO(cleaned))) as reopened:
-            self.assertEqual(reopened.active.max_row, 3)
-            self.assertEqual(reopened.active['M2'].value, '=SUM(F2:F2)')
-            self.assertEqual(reopened.active['C2'].value, 'Pending Company')
         ordered = sort_register_by_inward_date(stream.getvalue())
         with closing(load_workbook(BytesIO(ordered))) as reopened:
             self.assertEqual(reopened.active['A2'].value, 1)
