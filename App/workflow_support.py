@@ -220,7 +220,6 @@ class Report:
             'duplicate_serial_number': bool(batch.get('duplicate_serial_number')),
             'record_identity_conflict': batch.get('record_identity_conflict', ''),
             'workbook_read_only': bool(batch.get('_workbook_read_only')),
-            'historical_archive': bool(batch.get('historical_archive')),
             "outcome": outcome,
             "detail": detail,
             "certificate_no": str(batch.get("cod_no", "") or ""),

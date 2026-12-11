@@ -602,7 +602,6 @@ function needsAttention(row) {
 }
 function stateLabel(row) {
   const state = stateOf(row);
-  if (row.historical_archive) return 'Archived Completed';
   if (row.recycling_completed_pending_hdd) return 'Recycling sent';
   if (state === 'blank') return '';
   if (state === 'ready' && hasWarnings(row)) return 'Needs attention';
@@ -2095,10 +2094,6 @@ function compareRows(a, b) {
   const received = row => normalizeDate(savedCertificateDetails(row).inward_date);
   const company = currentCompanyName;
   const order = $('#company-sort')?.value;
-  if (!order || order === 'received-oldest') {
-    const archiveOrder = Number(Boolean(a.historical_archive)) - Number(Boolean(b.historical_archive));
-    if (archiveOrder) return archiveOrder;
-  }
   if (order === 'company') return company(a).localeCompare(company(b), undefined, {numeric:true}) || String(a.plant).localeCompare(String(b.plant));
   if (order === 'serial' || order === 'serial-lowest' || order === 'serial-highest') {
     const first = companySerial(a), second = companySerial(b);
@@ -2372,11 +2367,6 @@ function deletionAction(row, index, action) {
 function makeActions(row, index) {
   const td = element('td', 'queue-actions');
   const wrap = element('div', 'row-actions');
-  if (row.historical_archive) {
-    wrap.append(actionButton('Open workbook', 'open-workbook', index));
-    td.append(wrap);
-    return td;
-  }
   if ($('#status-filter').value === 'details_to_finish' && hasInward(row) && !recordIdentityIssue(row) && certificateWasGenerated(row)) {
     wrap.append(actionButton('Review & edit', 'edit-details', index, true));
     td.append(wrap); return td;

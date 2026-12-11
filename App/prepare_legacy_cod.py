@@ -6,19 +6,20 @@ import os
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+from zipfile import ZipFile
 
 from openpyxl.formatting.formatting import ConditionalFormattingList
 from openpyxl.formula.tokenizer import Tokenizer
-from openpyxl.styles import PatternFill
 from openpyxl.utils.cell import column_index_from_string, get_column_letter
 
 from app_paths import DATA_ROOT
-from certificate_core import checked_recycling_status, norm, parse_date, read_batches, register_header, text
+from certificate_core import batch_content, checked_recycling_status, norm, parse_date, read_batches, register_header, select_register, text
 from inward_serials import reserved_workbook_serials
 from certificate_drafts import read_register
 from plant_workbook_template import HEADERS, WIDTHS, plant_workbook_bytes
 from register_reader import load_workbook
-from workbook_store import repair_register_borders
+from register_rows import shift_register_rows
+from workbook_store import _attributes, _element, _sheet_member, repair_register_borders
 
 
 TABS = ("Completed COD", "COD never to be shared", "Pending COD")
@@ -115,9 +116,9 @@ def prepare_legacy_register(source, root):
             rule.formula = [formula.replace("$R", "$T") for formula in rule.formula]
             sheet.conditional_formatting.add("T2:T10000", rule)
 
-        archived, skipped, pending = [list(_source_blocks(legacy[tab])) for tab in TABS]
+        skipped, pending = [list(_source_blocks(legacy[tab])) for tab in TABS[1:]]
         reserved = reserved_workbook_serials(root, "plant1")
-        for source_sheet, cols, _, row, _ in (*archived, *skipped, *pending):
+        for source_sheet, cols, _, row, _ in (*skipped, *pending):
             serial = _identity(source_sheet.cell(row, cols["sn"]))
             if re.fullmatch(r"[0-9]{1,12}", serial):
                 reserved.add(int(serial))
@@ -134,8 +135,7 @@ def prepare_legacy_register(source, root):
             return (received is None, received)
 
         destination = 2
-        for source_sheet, cols, column_map, first, end in [*archived, *sorted(pending + skipped, key=date_key)]:
-            completed = source_sheet.title == TABS[0]
+        for source_sheet, cols, column_map, first, end in sorted(pending + skipped, key=date_key):
             row_map = {row: destination + row - first for row in range(first, end + 1)}
             for old, new in row_map.items():
                 for col, style in enumerate(template_styles, 1):
@@ -163,30 +163,26 @@ def prepare_legacy_register(source, root):
             sheet.cell(destination, 12, _identity(source_sheet.cell(first, cols["sn"])))
             sheet.cell(destination, 13, source_sheet.title)
             status_cell = sheet.cell(destination, 20)
-            if completed:
-                status_cell.value = "Archived Completed"
-                status_cell.fill = PatternFill("solid", fgColor="FFE4E7EB")
-            else:
-                sheet.cell(destination, 1, str(next_sn))
-                next_sn += 1
-                status_cell.value = "N/A" if source_sheet.title == TABS[1] else None
-                for position in row_map.values():
-                    cod, cod_date = sheet.cell(position, 18), sheet.cell(position, 19)
-                    if not text(cod.value) and not text(cod_date.value):
-                        continue
-                    reference = sheet.cell(position, 11)
-                    if (source_sheet.title == TABS[2] and position == destination
-                            and not text(reference.value) and not text(cod_date.value)
-                            and LEGACY_REFERENCE.fullmatch(text(cod.value))):
-                        reference.value, cod.value = cod.value, None
-                    else:
-                        raise ValueError(f'Check the COD and reference fields on "{source_sheet.title}" row {first}.')
+            sheet.cell(destination, 1, str(next_sn))
+            next_sn += 1
+            status_cell.value = "N/A" if source_sheet.title == TABS[1] else None
+            for position in row_map.values():
+                cod, cod_date = sheet.cell(position, 18), sheet.cell(position, 19)
+                if not text(cod.value) and not text(cod_date.value):
+                    continue
+                reference = sheet.cell(position, 11)
+                if (source_sheet.title == TABS[2] and position == destination
+                        and not text(reference.value) and not text(cod_date.value)
+                        and LEGACY_REFERENCE.fullmatch(text(cod.value))):
+                    reference.value, cod.value = cod.value, None
+                else:
+                    raise ValueError(f'Check the COD and reference fields on "{source_sheet.title}" row {first}.')
             destination += len(row_map)
 
         intermediate = BytesIO()
         book.save(intermediate)
         parsed = read_batches(intermediate)
-        if len(parsed) != len(pending) + len(skipped) or len(parsed.archived_records) != len(archived) or parsed.row_issues:
+        if len(parsed) != len(pending) + len(skipped) or parsed.archived_rows or parsed.row_issues:
             raise ValueError("The new register could not be reconciled with the source rows.")
         for row in parsed:
             status = checked_recycling_status(row)
@@ -196,17 +192,90 @@ def prepare_legacy_register(source, root):
     return repair_register_borders(output.getvalue())
 
 
+def _prune_shared_strings(data, sheet_name):
+    """Drop unreferenced strings so deleted cell text is absent from the XLSX."""
+    with ZipFile(BytesIO(data)) as source:
+        name = "xl/sharedStrings.xml"
+        if name not in source.namelist():
+            return data
+        member = _sheet_member(source, sheet_name)
+        sheet_xml = source.read(member).decode("utf-8")
+        strings_xml = source.read(name).decode("utf-8")
+
+        def string_value(fragment):
+            if _attributes(fragment).get("t") == "s":
+                return _element(fragment, "v").search(fragment)
+            return None
+
+        cells = _element(sheet_xml, "c")
+        indices = [int(value.group().split(">", 1)[1].split("<", 1)[0])
+                   for cell in cells.finditer(sheet_xml) if (value := string_value(cell.group()))]
+        position = {old: new for new, old in enumerate(sorted(set(indices)))}
+        strings = list(_element(strings_xml, "si").finditer(strings_xml))
+        if len(position) == len(strings):
+            return data
+        table = _element(strings_xml, "sst").search(strings_xml).group()
+        opening = table[:table.index(">") + 1]
+        for key, count in (("count", len(indices)), ("uniqueCount", len(position))):
+            opening = re.sub(rf"\b{key}=(['\"]).*?\1", f'{key}="{count}"', opening, count=1)
+        # Keep any trailing extension data, and retain the order of existing strings.
+        strings_xml = (strings_xml[:strings[0].start()] + "".join(strings[index].group() for index in position)
+                       + strings_xml[strings[-1].end():])
+        rewritten = _element(strings_xml, "sst").search(strings_xml)
+        old_open_end = strings_xml.index(">", rewritten.start()) + 1
+        strings_xml = strings_xml[:rewritten.start()] + opening + strings_xml[old_open_end:]
+
+        def rewrite_cell(match):
+            cell = match.group()
+            if (value := string_value(cell)) is None:
+                return cell
+            start, end = value.group().index(">") + 1, value.group().rfind("</")
+            old = int(value.group()[start:end])
+            return cell[:value.start() + start] + str(position[old]) + cell[value.start() + end:]
+
+        updated = {member: cells.sub(rewrite_cell, sheet_xml).encode("utf-8"),
+                   name: strings_xml.encode("utf-8")}
+        output = BytesIO()
+        with ZipFile(output, "w") as target:
+            for entry in source.infolist():
+                target.writestr(entry, updated.get(entry.filename, source.read(entry.filename)))
+        return output.getvalue()
+
+
+def remove_preautomation_rows(data):
+    """Clean up a consolidated sheet previously produced with completed history."""
+    before = read_batches(BytesIO(data))
+    if not before.consolidated_mis or not before.archived_rows:
+        raise ValueError("Choose a previously prepared register that still contains completed history.")
+    with closing(load_workbook(BytesIO(data))) as book:
+        sheet, header, _ = select_register(book)
+        if len(book.worksheets) != 1 or before.archived_rows != list(range(header + 1, header + 1 + len(before.archived_rows))):
+            raise ValueError("Prepare a fresh register from the original MIS when historical rows have been moved.")
+        name = sheet.title
+    updated = shift_register_rows(data, header + 1, len(before.archived_rows), delete=True)
+    updated = repair_register_borders(_prune_shared_strings(updated, name))
+    after = read_batches(BytesIO(updated))
+    def facts(rows):
+        return [(batch_content(row), row["cod_no"], row["cod_date"], row["issued"]) for row in rows]
+    if after.archived_rows or facts(before) != facts(after) or after.row_issues:
+        raise ValueError("The working rows could not be verified after removing completed history.")
+    return updated
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Original three-tab Excel workbook")
     parser.add_argument("destination", type=Path, help="New consolidated .xlsx workbook")
+    parser.add_argument("--remove-archived", action="store_true",
+                        help="Copy a previously consolidated register and omit its pre-automation completed entries")
     args = parser.parse_args()
     if args.source.suffix.casefold() != ".xlsx" or args.destination.suffix.casefold() != ".xlsx":
         parser.error("Choose .xlsx files.")
     if args.destination.exists():
         parser.error("Choose a new destination filename.")
     try:
-        result = prepare_legacy_register(args.source, DATA_ROOT)
+        result = (remove_preautomation_rows(args.source.read_bytes()) if args.remove_archived
+                  else prepare_legacy_register(args.source, DATA_ROOT))
         temporary = None
         try:
             with NamedTemporaryFile(dir=args.destination.resolve().parent, suffix=".xlsx", delete=False) as output:

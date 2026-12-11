@@ -73,7 +73,6 @@ def assign_missing_serial_numbers(data, *, root=None, plant=None):
     if not candidates:
         return data, []
     reserved = reserved_workbook_serials(root, plant) if root is not None else set()
-    reserved.update(parsed.archived_serials)
 
     book = load_workbook(BytesIO(data), data_only=False)
     try:

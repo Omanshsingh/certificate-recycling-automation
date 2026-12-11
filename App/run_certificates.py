@@ -114,9 +114,7 @@ def workbook_cod_ownership_issue(batch, batches, manual_records=()):
                              for value in other.get('reserved_cod_numbers', ()))
         if key != own and (cod_identity(other.get('cod_no')) == identity or reserved_match):
             plant = str(other.get('source_id') or '').replace('plant', 'Plant ')
-            if other.get('_archived_excel_row'):
-                owners.append(f'{plant}, archived sheet "{other.get("source_sheet")}", row {other.get("source_row")}')
-            elif other.get('_unassigned_excel_row'):
+            if other.get('_unassigned_excel_row'):
                 owners.append(f'{plant}, sheet "{other.get("source_sheet")}", row {other.get("source_row")} (no Serial Number)')
             else:
                 owners.append(f'{plant}, sheet "{other.get("source_sheet")}", row {other.get("source_row")} '
@@ -200,9 +198,6 @@ def _read_sources(paths, sessions, report):
             if isinstance(sessions[index - 1], WorkbookSnapshot):
                 batch['_workbook_read_only'] = True
             batches.append(batch)
-        for archived in parsed.archived_records:
-            report.add(dict(archived, source_id=source_id, source_path=str(path)),
-                       'completed', 'Archived completed COD.')
     report.scan_complete = len(report.observed_sources) == sum(path is not None for path in paths)
     return batches
 

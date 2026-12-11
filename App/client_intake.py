@@ -262,7 +262,7 @@ def stage_new_client(session, raw, *, reserved_serials=(), recycling_needed=True
         else:
             sequence = max([int(batch['case_id']) for batch in original
                             if re.fullmatch(r'\d{1,12}', batch['case_id'])] or [0]) + 1
-            while str(sequence) in ids or sequence in reserved_serials or sequence in original.archived_serials:
+            while str(sequence) in ids or sequence in reserved_serials:
                 sequence += 1
             case_id = str(sequence)
         # Copy the register's real client separator and plain supplier style.

@@ -482,6 +482,7 @@ def configured_paths(settings=None, allow_unavailable=False):
 
 def workbook_display_scope(state, slots):
     connected = {f'plant{index}': path for index, path in enumerate(slots, 1) if path is not None}
+    state = dict(state, rows=[row for row in state['rows'] if not row.get('historical_archive')])
     if len(connected) != 1:
         return state
     rows = [row for row in state['rows'] if row.get('source_kind') != 'manual'
@@ -676,6 +677,7 @@ def latest_result():
     value = json.loads(RESULTS_PATH.read_text(encoding="utf-8"))
     if not isinstance(value, dict) or not isinstance(value.get("rows"), list):
         raise ValueError("The latest work list is unreadable. Refresh the workbooks to rebuild it.")
+    value['rows'] = [row for row in value['rows'] if not row.get('historical_archive')]
     return value
 
 

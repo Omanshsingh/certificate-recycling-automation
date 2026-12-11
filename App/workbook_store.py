@@ -218,10 +218,9 @@ def _inward_blocks(sheet, batches):
 
 
 def _register_layout_blocks(sheet, batches):
-    # Archived completed inwards share the printed register layout even though
-    # only active inwards participate in certificate work and date sorting.
-    return _inward_blocks(sheet, [batch for batch in (*batches, *getattr(batches, 'archived_records', ()))
-                                  if batch['source_sheet'] == sheet.title])
+    blocks = _inward_blocks(sheet, [batch for batch in batches if batch['source_sheet'] == sheet.title])
+    excluded = getattr(batches, 'archived_rows', ())
+    return [(first, next((row - 1 for row in excluded if first < row <= last), last)) for first, last in blocks]
 
 
 def _style_inward_dividers(sheet, blocks):
@@ -512,10 +511,12 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
     """
     batches = read_batches(BytesIO(data))
     if not batches:
-        return repair_register_borders(data, book=book, batches=batches) if batches.archived_records else data
+        return data
     if batches.legacy_mis and not batches.consolidated_mis:
         # Keep the legacy MIS register in its Excel order alongside the source
         # tabs. Changes to layout must preserve the archived worksheets.
+        return repair_register_borders(data, book=book, batches=batches)
+    if batches.archived_rows and batches.archived_rows[-1] >= batches[0]['source_row']:
         return repair_register_borders(data, book=book, batches=batches)
     # Sorting moves physical blocks, not Serial Number identities. Duplicates
     # elsewhere in the register must not prevent an unrelated inward save.
@@ -604,8 +605,7 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
                         unsafe('another worksheet contains formulas that may depend on these rows')
                 covered = {row: (first, last) for first, last in blocks for row in range(first, last + 1)}
                 archive_end = blocks[0][0] - 1
-                fixed_archive = bool(batches.consolidated_mis and batches.archived_records
-                                     and all(record['source_row'] <= archive_end for record in batches.archived_records))
+                fixed_archive = bool(batches.archived_rows and batches.archived_rows[-1] <= archive_end)
                 for row in sheet:
                     for cell in row:
                         if cell.data_type == 'f':
@@ -754,8 +754,7 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
             (batch_content(batch), batch['cod_no'], batch['cod_date'], batch['issued']) for batch in batches}
         after_content = {(batch['source_sheet'], batch['source_row']):
             (batch_content(batch), batch['cod_no'], batch['cod_date'], batch['issued']) for batch in after}
-        if (before_content != after_content or after.archived_records != batches.archived_records
-                or after.archived_cods != batches.archived_cods):
+        if before_content != after_content or after.archived_rows != batches.archived_rows:
             raise ValueError('The inward order could not be verified; the original workbook was kept.')
         if source_rows is not None:
             source_rows.update(relocated_rows)

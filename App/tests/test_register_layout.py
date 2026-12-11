@@ -15,9 +15,9 @@ from openpyxl.utils.cell import get_column_letter
 
 from certificate_core import cod_reservation_rows, read_batches
 from client_intake import stage_new_client
-from prepare_legacy_cod import prepare_legacy_register
+from prepare_legacy_cod import prepare_legacy_register, remove_preautomation_rows
 from register_rows import ensure_material_capacity
-from run_certificates import _reserved_sequences, run, workbook_cod_ownership_issue
+from run_certificates import _reserved_sequences, run
 from workbook_store import (WorkbookSession, _sheet_member, add_tracking_column, sort_register_by_inward_date,
                             stage_certificate_details)
 
@@ -53,12 +53,11 @@ class RegisterLayoutTests(unittest.TestCase):
         batches = read_batches(BytesIO(prepared))
         self.assertEqual([(row['case_id'], row['issued'], row['reference']) for row in batches],
                          [('4', 'N/A', ''), ('5', 'Ready', '2026040013')])
-        self.assertEqual([(row['case_id'], row['cod_no']) for row in batches.archived_records],
-                         [('1', '0250')])
+        self.assertEqual(batches.archived_rows, [])
         with closing(load_workbook(BytesIO(prepared))) as output:
             self.assertEqual(output.sheetnames, ['Plant 1'])
-            self.assertEqual(output.active['J2'].value, '=SUM(H2:H3)')
-            self.assertTrue({'A2:A3', 'C2:C3'} <= {str(area) for area in output.active.merged_cells.ranges})
+            self.assertEqual(output.active.max_row, 3)
+            self.assertNotIn('Archive Client', [row[2] for row in output.active.values])
 
     def test_single_sheet_mis_keeps_archived_rows_out_of_the_queue(self):
         from datetime import date
@@ -82,10 +81,10 @@ class RegisterLayoutTests(unittest.TestCase):
         book.close()
         parsed = read_batches(stream)
         self.assertEqual([(row['case_id'], row['issued']) for row in parsed], [('7', 'Ready'), ('8', 'N/A')])
-        self.assertEqual(parsed.archived_serials, {1})
+        self.assertEqual(parsed.archived_rows, [2, 3])
         reservations = list(cod_reservation_rows(parsed, 'plant1'))
         self.assertEqual(_reserved_sequences(reservations, {}, self.root / 'Certificates', inventory={'entries': []}),
-                         {240})
+                         set())
         self.assertEqual(parsed.row_issues, [])
         path = self.root / 'Only plant.xlsx'
         path.write_bytes(stream.getvalue())
@@ -94,21 +93,22 @@ class RegisterLayoutTests(unittest.TestCase):
             read_only_preflight=True, progress=None, report_sink=report)
         self.assertTrue(report['scan_complete'])
         self.assertEqual(report['observed_sources'], ['plant1'])
-        self.assertEqual([(row['sn'], row['historical_archive']) for row in report['rows']],
-                         [('1', True), ('7', False), ('8', False)])
+        self.assertEqual([row['sn'] for row in report['rows']], ['7', '8'])
+        cleaned = remove_preautomation_rows(stream.getvalue())
+        self.assertEqual([row['case_id'] for row in read_batches(BytesIO(cleaned))], ['7', '8'])
+        with closing(load_workbook(BytesIO(cleaned))) as reopened:
+            self.assertEqual(reopened.active.max_row, 3)
+            self.assertEqual(reopened.active['M2'].value, '=SUM(F2:F2)')
+            self.assertEqual(reopened.active['C2'].value, 'Pending Company')
         ordered = sort_register_by_inward_date(stream.getvalue())
         with closing(load_workbook(BytesIO(ordered))) as reopened:
             self.assertEqual(reopened.active['A2'].value, 1)
             self.assertEqual(reopened.active['A4'].value, 8)
             self.assertEqual(reopened.active['M2'].value, '=SUM(F2:F3)')
             self.assertEqual(reopened.active['M5'].value, '=SUM(F5:F5)')
-            merged = {str(area) for area in reopened.active.merged_cells.ranges}
-            self.assertIn('A2:A3', merged)
-            self.assertIn('C2:C3', merged)
-            self.assertNotIn('E2:E3', merged)
             self.assertEqual(reopened.active['E3'].value, 'PC accessories')
 
-    def test_legacy_mis_refresh_keeps_archives_and_reserves_old_cod(self):
+    def test_legacy_mis_refresh_leaves_original_historical_sheets_untouched(self):
         from datetime import date
 
         book = Workbook()
@@ -136,12 +136,9 @@ class RegisterLayoutTests(unittest.TestCase):
                                             root=self.root, plant='plant1')
         parsed = read_batches(path)
         self.assertEqual([(row['case_id'], row['issued']) for row in parsed], [('7', 'Ready'), ('2', 'N/A')])
-        self.assertEqual(parsed.archived_serials, {1, 2})
         reservations = list(cod_reservation_rows(parsed, 'plant1'))
         self.assertEqual(_reserved_sequences(reservations, {}, self.root / 'Certificates', inventory={'entries': []}),
-                         {240})
-        self.assertIn('archived sheet "Completed COD"', workbook_cod_ownership_issue(
-            {'case_id': '7', 'source_id': 'plant1', 'cod_no': '240'}, reservations))
+                         set())
         with WorkbookSession(path, self.root / 'backups') as session:
             edited, verified = stage_certificate_details(
                 session, dict(parsed[0], reference='REF-UPDATED', cod_date=date(2026, 5, 1)))

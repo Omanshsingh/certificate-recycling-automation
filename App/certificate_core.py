@@ -290,25 +290,21 @@ class ParsedBatches(list):
     """Client rows plus non-client Excel row issues that must remain visible."""
 
     def __init__(self, batches=(), row_issues=(), *, legacy_mis=False,
-                 consolidated_mis=False, archived_cods=(), archived_serials=(), archived_records=()):
+                 consolidated_mis=False, archived_rows=()):
         super().__init__(batches)
         self.row_issues = list(row_issues)
         self.legacy_mis = legacy_mis
         self.consolidated_mis = consolidated_mis
-        self.archived_cods = list(archived_cods)
-        self.archived_serials = set(archived_serials)
-        self.archived_records = list(archived_records)
+        self.archived_rows = list(archived_rows)
 
 
 def cod_reservation_rows(parsed, plant):
-    """Expose historical and unassigned CODs to number and ownership checks."""
-    for rows, flag in ((parsed.archived_cods, '_archived_excel_row'),
-                       (parsed.row_issues, '_unassigned_excel_row')):
-        for row in rows:
-            if row.get('reserved_cod_numbers'):
-                yield {'case_id': '', 'source_id': plant, 'source_sheet': row['sheet'],
-                       'source_row': row['row'], 'reserved_cod_numbers': row['reserved_cod_numbers'],
-                       flag: True}
+    """Expose unassigned CODs in the working register to ownership checks."""
+    for row in parsed.row_issues:
+        if row.get('reserved_cod_numbers'):
+            yield {'case_id': '', 'source_id': plant, 'source_sheet': row['sheet'],
+                   'source_row': row['row'], 'reserved_cod_numbers': row['reserved_cod_numbers'],
+                   '_unassigned_excel_row': True}
 
 
 def _read_batches(path):
@@ -333,21 +329,6 @@ def _read_batches(path):
         }
         consolidated_mis = 'legacy_cod_source' in header_columns
         legacy_mis = archive_headers.keys() == LEGACY_COD_ARCHIVES or consolidated_mis
-        archived_cods = []
-        archived_serials = set()
-        if legacy_mis:
-            for title, (archive_header, archive_cols) in archive_headers.items():
-                archive = workbook[title]
-                archived_serials.update(int(serial) for (cell,) in archive.iter_rows(
-                    min_row=archive_header + 1, min_col=archive_cols['sn'] + 1,
-                    max_col=archive_cols['sn'] + 1) if re.fullmatch(r'[0-9]{1,12}', serial := text(cell.value)))
-                for (cell,) in archive.iter_rows(min_row=archive_header + 1,
-                                                 min_col=archive_cols['cod_no'] + 1,
-                                                 max_col=archive_cols['cod_no'] + 1):
-                    value = text(cell.value)
-                    if value and cell.data_type != 'f':
-                        archived_cods.append({'sheet': archive.title, 'row': cell.row,
-                                              'reserved_cod_numbers': [value]})
         rows = list(sheet.iter_rows(min_row=header_row, values_only=True))
         epoch = workbook.epoch
         mapping = {key: {'column': get_column_letter(index + 1), 'heading': text(rows[0][index])}
@@ -404,7 +385,7 @@ def _read_batches(path):
     current = None
     legacy_source_col = cols.get('legacy_cod_source')
     archived_block = False
-    archived_records = []
+    archived_rows = []
     summary_labels = {'total', 'subtotal', 'grandtotal', 'totalweight', 'totalweightkg', 'totalweightinkg'}
     header_signature = tuple(norm(value) for value in rows[0])
 
@@ -425,28 +406,13 @@ def _read_batches(path):
                 f'Excel row {excel_row} repeats the register headings. The row was ignored; other clients remain available.')
             continue
         case_id = read_cell_text('sn', raw[cols['sn']], excel_row)
-        if legacy_source_col is not None and case_id:
-            archived_block = norm(raw[legacy_source_col]) == 'completedcod'
+        if legacy_source_col is not None:
+            preautomation = norm(raw[legacy_source_col]) == 'completedcod'
+            if case_id or preautomation:
+                archived_block = preautomation
         if archived_block:
             current = None
-            if re.fullmatch(r'[0-9]{1,12}', case_id):
-                archived_serials.add(int(case_id))
-            cod = ''
-            if 'cod_no' in cols:
-                cod = read_cell_text('cod_no', raw[cols['cod_no']], excel_row)
-                if cod and not cod.startswith('='):
-                    archived_cods.append({'sheet': sheet_name, 'row': excel_row,
-                                          'reserved_cod_numbers': [cod]})
-            if case_id:
-                archived_records.append({
-                    'case_id': case_id, 'source_sheet': sheet_name, 'source_row': excel_row,
-                    'historical_archive': True, 'issued': 'Completed', 'cod_no': cod,
-                    'inward_date': excel_date(raw[cols['inward_date']], epoch, parse_date),
-                    'cod_date': (excel_date(raw[cols['cod_date']], epoch, parse_date)
-                                 if 'cod_date' in cols else None),
-                    **{key: text(raw[cols[key]]) for key in ('supplier', 'location', 'form6', 'reference')
-                       if key in cols},
-                })
+            archived_rows.append(excel_row)
             continue
         item_label = text(raw[cols['item']])
         # Notes with no certificate/material data are not new company records.
@@ -720,9 +686,7 @@ def _read_batches(path):
             batch['issues'].append(issue)
             batch['blocking_issues'].append(issue)
     return ParsedBatches(batches, row_issues, legacy_mis=legacy_mis,
-                         consolidated_mis=consolidated_mis,
-                         archived_cods=archived_cods, archived_serials=archived_serials,
-                         archived_records=archived_records)
+                         consolidated_mis=consolidated_mis, archived_rows=archived_rows)
 
 
 def inward_details_complete(batch, as_of=None):
