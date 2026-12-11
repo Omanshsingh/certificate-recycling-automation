@@ -41,6 +41,24 @@ def hdd_repair_matches_inward(batch, details):
                      or (reference and reference == text(batch.get('reference')).casefold())))
 
 
+def linked_hdd_matches_workbook(batch, details):
+    """Check whether a local link actually belongs to the connected register."""
+    tracked = cod_identity(batch.get('hdd_cod_no'))
+    return bool(tracked and tracked == cod_identity(details.get('cod_no'))) or hdd_repair_matches_inward(batch, details)
+
+
+def records_linked_to_workbook(records, plant, batches):
+    current = {text(batch.get('case_id')).casefold(): batch for batch in batches}
+    matched = []
+    for record in records:
+        details = record.get('details', {})
+        link = details.get('destruction_source') or {}
+        batch = current.get(text(link.get('case_id')).casefold())
+        if link.get('plant') == plant and not link.get('record_id') and batch and linked_hdd_matches_workbook(batch, details):
+            matched.append(record)
+    return matched
+
+
 def recover_hdd_tracking_link(session, batches, record, issued_date):
     """Relink a missing SN only when Excel still proves the HDD's identity."""
     from inward_serials import LINK_KEY, links_from

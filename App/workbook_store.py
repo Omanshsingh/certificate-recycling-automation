@@ -34,10 +34,10 @@ from openpyxl.styles.stylesheet import write_stylesheet
 from openpyxl.xml.functions import tostring
 
 from register_protection import externally_protected, remove_issued_inward_protection
-from certificate_core import (batch_content, columns, inward_details_complete, material_items, number,
+from certificate_core import (aggregate_inward_status, batch_content, checked_recycling_status, columns, material_items, number,
                               parse_date, read_batches, register_header, select_register, status_value,
-                              source_value_issues, supplier_is_always_not_applicable, text)
-from workbook_metadata import write_details
+                              text)
+from workbook_metadata import write_details, write_details_many
 
 
 # Only exact workbook snapshots that completed layout repair may skip it
@@ -215,6 +215,13 @@ def _inward_blocks(sheet, batches):
                         if area.min_row >= starts[-1]])
     return [(start, starts[index + 1] - 1 if index + 1 < len(starts) else last)
             for index, start in enumerate(starts)]
+
+
+def _register_layout_blocks(sheet, batches):
+    # Archived completed inwards share the printed register layout even though
+    # only active inwards participate in certificate work and date sorting.
+    return _inward_blocks(sheet, [batch for batch in (*batches, *getattr(batches, 'archived_records', ()))
+                                  if batch['source_sheet'] == sheet.title])
 
 
 def _style_inward_dividers(sheet, blocks):
@@ -442,7 +449,7 @@ def repair_register_borders(data, *, book=None, batches=None):
         sheet, _, _ = select_register(book)
         if externally_protected(sheet):
             return data
-        blocks = _inward_blocks(sheet, [b for b in batches if b['source_sheet'] == sheet.title])
+        blocks = _register_layout_blocks(sheet, batches)
         if not blocks:
             return data
         with ZipFile(BytesIO(data)) as archive:
@@ -505,7 +512,11 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
     """
     batches = read_batches(BytesIO(data))
     if not batches:
-        return data
+        return repair_register_borders(data, book=book, batches=batches) if batches.archived_records else data
+    if batches.legacy_mis and not batches.consolidated_mis:
+        # Keep the legacy MIS register in its Excel order alongside the source
+        # tabs. Changes to layout must preserve the archived worksheets.
+        return repair_register_borders(data, book=book, batches=batches)
     # Sorting moves physical blocks, not Serial Number identities. Duplicates
     # elsewhere in the register must not prevent an unrelated inward save.
     owns_book = book is None
@@ -536,7 +547,7 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
             raise UnsupportedReorderError('Automatic date sorting is unavailable because ' + reason +
                                           '. Row order was kept. Sort dates in Excel if needed.')
 
-        def move_formula(formula, first, last):
+        def move_formula(formula, first, last, *, translate=True):
             if not isinstance(formula, str):
                 unsafe('a shared or array formula needs Excel to move it')
             try:
@@ -556,8 +567,9 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
                     refs = re.findall(r'(\$?[A-Z]{1,3}\$?)(\d+)', value, re.I)
                     if any(not first <= int(row) <= last for _, row in refs):
                         unsafe('a formula refers to a different inward or a fixed worksheet row')
-                    value = re.sub(r'(\$?[A-Z]{1,3}\$?)(\d+)',
-                                   lambda match: match[1] + str(row_map[int(match[2])]), value, flags=re.I)
+                    if translate:
+                        value = re.sub(r'(\$?[A-Z]{1,3}\$?)(\d+)',
+                                       lambda match: match[1] + str(row_map[int(match[2])]), value, flags=re.I)
                 result.append(value)
             return '=' + ''.join(result)
 
@@ -591,12 +603,20 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
                     if any(cell.data_type == 'f' for row in other for cell in row):
                         unsafe('another worksheet contains formulas that may depend on these rows')
                 covered = {row: (first, last) for first, last in blocks for row in range(first, last + 1)}
+                archive_end = blocks[0][0] - 1
+                fixed_archive = bool(batches.consolidated_mis and batches.archived_records
+                                     and all(record['source_row'] <= archive_end for record in batches.archived_records))
                 for row in sheet:
                     for cell in row:
                         if cell.data_type == 'f':
-                            if cell.row not in covered:
+                            formula = shared_values.get(cell.coordinate, cell.value)
+                            if fixed_archive and header_row < cell.row <= archive_end:
+                                # Keep the archive stationary. Its totals may only read the archive.
+                                move_formula(formula, header_row + 1, archive_end, translate=False)
+                            elif cell.row not in covered:
                                 unsafe('a formula outside the inward blocks may depend on the register')
-                            move_formula(shared_values.get(cell.coordinate, cell.value), *covered[cell.row])
+                            else:
+                                move_formula(formula, *covered[cell.row])
                 for area in sheet.merged_cells.ranges:
                     overlaps = area.max_row >= blocks[0][0] and area.min_row <= blocks[-1][1]
                     if overlaps and (area.min_row not in row_map or area.max_row not in row_map
@@ -609,7 +629,8 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
 
             unassigned = {issue['row'] for issue in getattr(batches, 'row_issues', ())}
             style_ids, styles, xml = _register_border_styles(
-                book, sheet, blocks, xml, archive.read('xl/styles.xml').decode('utf-8'), unassigned)
+                book, sheet, _register_layout_blocks(sheet, batches), xml,
+                archive.read('xl/styles.xml').decode('utf-8'), unassigned)
             xml = _patch_cell_styles(xml, style_ids)
             rows_section = _element(xml, 'sheetData').search(xml)
             rows = []
@@ -733,7 +754,8 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
             (batch_content(batch), batch['cod_no'], batch['cod_date'], batch['issued']) for batch in batches}
         after_content = {(batch['source_sheet'], batch['source_row']):
             (batch_content(batch), batch['cod_no'], batch['cod_date'], batch['issued']) for batch in after}
-        if before_content != after_content:
+        if (before_content != after_content or after.archived_records != batches.archived_records
+                or after.archived_cods != batches.archived_cods):
             raise ValueError('The inward order could not be verified; the original workbook was kept.')
         if source_rows is not None:
             source_rows.update(relocated_rows)
@@ -743,7 +765,7 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
             book.close()
 
 
-def sync_generated_styles(book, styles_xml):
+def sync_generated_styles(book, styles_xml, *, include_number_formats=False):
     """Save styles synthesized when openpyxl reads merged border edges.
 
     Style IDs registered by Cell.style_id may exceed the original XLSX style
@@ -751,6 +773,12 @@ def sync_generated_styles(book, styles_xml):
     Original style IDs and definitions remain untouched.
     """
     generated = tostring(write_stylesheet(book)).decode('utf-8')
+    format_ids = {}
+    if include_number_formats:
+        for match in _element(generated, 'numFmt').finditer(generated):
+            attrs = _attributes(match.group())
+            styles_xml, format_id = _number_format_id(styles_xml, attrs['formatCode'])
+            format_ids[attrs['numFmtId']] = format_id
     for section_name, child_name in (('borders', 'border'), ('cellXfs', 'xf')):
         original = _element(styles_xml, section_name).search(styles_xml)
         emitted = _element(generated, section_name).search(generated)
@@ -761,6 +789,9 @@ def sync_generated_styles(book, styles_xml):
         extras = ''.join(item.group() for item in after[len(before):])
         if not extras:
             continue
+        if format_ids and section_name == 'cellXfs':
+            extras = re.sub(r'\bnumFmtId="(\d+)"',
+                            lambda match: f'numFmtId="{format_ids.get(match[1], match[1])}"', extras)
         prefix = original.group('p')
         if prefix:
             extras = re.sub(r'<(/?)([A-Za-z_][\w.-]*)(?=[\s/>])',
@@ -1454,7 +1485,7 @@ def _add_alert_conditional_formatting(sheet_xml, *, sn_column, date_column,
     return _renumber_conditional_priorities(sheet_xml)
 
 
-def _date_style(styles_xml, existing_index, format_code=None):
+def _number_format_id(styles_xml, format_code):
     num_format = '14'
     if format_code:
         formats = _element(styles_xml, 'numFmts').search(styles_xml)
@@ -1477,6 +1508,11 @@ def _date_style(styles_xml, existing_index, format_code=None):
             else:
                 pos = _element(styles_xml, 'fonts').search(styles_xml).start()
                 styles_xml = styles_xml[:pos] + f'<{prefix}numFmts count="1">{fragment}</{prefix}numFmts>' + styles_xml[pos:]
+    return styles_xml, num_format
+
+
+def _date_style(styles_xml, existing_index, format_code=None):
+    styles_xml, num_format = _number_format_id(styles_xml, format_code)
     section = _element(styles_xml, "cellXfs").search(styles_xml)
     if section is None:
         raise ValueError("Workbook cell styles are missing.")
@@ -1504,6 +1540,54 @@ def _sheet_member(archive, sheet_name):
     rels = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
     target = next(r.attrib["Target"] for r in rels if r.attrib["Id"] == rel_id)
     return target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("xl", target))
+
+
+def _save_edited_register(data, book, sheet, *, legacy_mis=False):
+    buffer = BytesIO()
+    book.save(buffer)
+    if not legacy_mis:
+        return buffer.getvalue()
+
+    # Openpyxl rewrites shared strings and clears formula caches throughout the
+    # workbook. Use its edited register data with the original Excel package.
+    with ZipFile(BytesIO(data)) as source, ZipFile(buffer) as emitted:
+        member = _sheet_member(source, sheet.title)
+        xml = source.read(member).decode('utf-8')
+        edited = emitted.read(_sheet_member(emitted, sheet.title)).decode('utf-8')
+        for tag in ('dimension', 'cols', 'sheetData', 'mergeCells'):
+            current = _element(xml, tag).search(xml)
+            revised = _element(edited, tag).search(edited)
+            replacement = revised.group() if revised else ''
+            if current:
+                xml = xml[:current.start()] + replacement + xml[current.end():]
+            elif revised and tag == 'mergeCells':
+                areas = {_attributes(area.group())['ref']
+                         for area in _element(replacement, 'mergeCell').finditer(replacement)}
+                xml = _patch_register_merges(xml, set(), areas)
+            elif revised:
+                following = ('sheetViews', 'sheetFormatPr', 'cols', 'sheetData') if tag == 'dimension' else ('sheetData',)
+                position = min(match.start() for name in following if (match := _element(xml, name).search(xml)))
+                xml = xml[:position] + replacement + xml[position:]
+        styles = sync_generated_styles(book, source.read('xl/styles.xml').decode('utf-8'),
+                                       include_number_formats=True)
+        changes = {member: xml.encode('utf-8'), 'xl/styles.xml': styles.encode('utf-8')}
+        if sheet.tables:
+            emitted_tables = {}
+            for name in emitted.namelist():
+                if name.startswith('xl/tables/') and name.endswith('.xml'):
+                    table = emitted.read(name)
+                    emitted_tables[ET.fromstring(table).get('name')] = table
+            for name in source.namelist():
+                if name.startswith('xl/tables/') and name.endswith('.xml'):
+                    table_name = ET.fromstring(source.read(name)).get('name')
+                    if table_name in sheet.tables:
+                        changes[name] = emitted_tables[table_name]
+        output = BytesIO()
+        with ZipFile(output, 'w') as target:
+            target.comment = source.comment
+            for info in source.infolist():
+                target.writestr(copy(info), changes.get(info.filename, source.read(info.filename)))
+        return output.getvalue()
 
 
 def _write_tracking_cells(data, current, book, cells, certificate_no, certificate_date, status):
@@ -1661,7 +1745,8 @@ class WorkbookSession:
                 from inward_serials import unbind_workbook
                 unbind_workbook(self.path)
 
-    def ensure_alert_formatting(self, sheet_name, batches=None, as_of=None, *, root=None, plant=None):
+    def ensure_alert_formatting(self, sheet_name, batches=None, as_of=None, *, root=None, plant=None,
+                                hdd_statuses_by_inward=None):
         """Refresh colors and promote complete, unselected inwards to Ready."""
         check = load_workbook(BytesIO(self.data), data_only=False)
         try:
@@ -1747,6 +1832,9 @@ class WorkbookSession:
                 "completed": "Completed",
             }
             status_updates = []
+            tracking_updates = []
+            classified = []
+            original_serials = {str(new).casefold(): str(old).casefold() for old, new in serial_changes.items()}
             for row_number in range(first_row, sheet.max_row + 1):
                 cell = sheet.cell(row_number, cols["issued"] + 1)
                 if cell.data_type == "f" or (externally_protected(sheet) and cell.protection.locked):
@@ -1754,7 +1842,7 @@ class WorkbookSession:
                 batch = sheet_batches.get(row_number)
                 # A history conflict belongs to this inward. Preserve its
                 # status while allowing other complete records to become Ready.
-                if batch and batch.get('record_identity_conflict'):
+                if batch and (batch.get('record_identity_conflict') or batch.get('duplicate_serial_number')):
                     continue
                 if any(area.min_row <= row_number <= area.max_row for area in status_merges):
                     if not batch:
@@ -1765,15 +1853,29 @@ class WorkbookSession:
                         continue
                 current_status = status_value(cell.value)
                 canonical = status_labels.get(current_status)
-                if batch and supplier_is_always_not_applicable(batch.get("supplier")):
-                    canonical = "N/A"
-                elif batch and current_status in {"blank", "ready", "alert"}:
-                    if source_value_issues(batch, as_of):
-                        canonical = "Alert"
-                    elif inward_details_complete(batch, as_of):
-                        canonical = "Ready"
+                if batch:
+                    recycling = checked_recycling_status(batch, as_of)
+                    actual = status_labels.get(recycling, batch.get('_recycling_status', batch['issued']))
+                    sn = str(batch['case_id']).strip().casefold()
+                    key = (plant, original_serials.get(sn, sn))
+                    if hdd_statuses_by_inward is None and batch.get('_aggregate_status'):
+                        # Without a view of the linked records, leave a managed dropdown alone.
+                        continue
+                    hdd = (hdd_statuses_by_inward or {}).get(key, ['alert'] if batch.get('hdd_cod_no') else [])
+                    if hdd or batch.get('_aggregate_status'):
+                        canonical = aggregate_inward_status(actual, hdd)
+                        recycling_completed = recycling == 'completed' and any(s != 'completed' for s in hdd)
+                        if (batch.get('_aggregate_status') != canonical
+                                or batch.get('_recycling_status') != actual
+                                or batch.get('recycling_completed') != recycling_completed):
+                            tracking_updates.append((sheet_name, batch['case_id'], {
+                                '_recycling_status': actual,
+                                '_aggregate_status': canonical,
+                                '_recycling_completed': recycling_completed,
+                            }))
                     else:
-                        canonical = "Alert"
+                        canonical = status_labels.get(recycling)
+                    classified.append((batch, actual, canonical))
                 if canonical is not None and cell.value != (canonical or None):
                     status_updates.append((cell.coordinate, canonical))
         finally:
@@ -1839,19 +1941,16 @@ class WorkbookSession:
                         target.writestr(info, changed.get(info.filename, source.read(info.filename)))
                 updated = buffer.getvalue()
         fitted = normalize_register_presentation(updated, wrap_only=True, fit_register=True)
+        if tracking_updates:
+            fitted = write_details_many(fitted, tracking_updates)
         fitted = remove_issued_inward_protection(fitted)
         backup = self._persist(fitted, exact=True) if fitted != self.data else self.backup_path
         if not self.order_warning:
             _FORMATTED_REGISTERS.append(_register_layout_key(self.data))
-        for coordinate, canonical in status_updates:
-            batch = sheet_batches.get(int(re.search(r"\d+$", coordinate).group()))
-            if batch is not None:
-                batch["issued"] = canonical
-                # The runner reads `_recycling_status` as the effective value.
-                # Keep it in sync with the in-memory status update so a blank
-                # inward that was just auto-classified Ready/Alert is handled
-                # in this same pass instead of waiting for another refresh.
-                batch["_recycling_status"] = canonical
+        for batch, actual, canonical in classified:
+            batch['_recycling_status'] = actual
+            if canonical is not None:
+                batch['issued'] = batch['excel_status'] = canonical
         return backup
 
     def prepare(self, batch, certificate_no=None, **_legacy_options):
@@ -1887,9 +1986,11 @@ class WorkbookSession:
             book.close()
 
     def commit(self, batch, certificate_no, certificate_date, target_status="Generated", overrides=None,
-               staged_data=None, allow_reissue=False, new_batch=False, deferred_form6=None, deferred_reference=None):
+               staged_data=None, allow_reissue=False, new_batch=False, deferred_form6=None, deferred_reference=None,
+               *, hdd_statuses=()):
         if status_value(target_status) != "generated":
             raise ValueError("The app writes Generated after it creates the PDF. Set Completed only after the certificate has been sent.")
+        excel_status = aggregate_inward_status(target_status, hdd_statuses)
         if self.context is None:
             raise PermissionError("The workbook became unavailable during its update. Close it in Excel and run again.")
         original_batches = read_batches(BytesIO(self.data))
@@ -1992,7 +2093,7 @@ class WorkbookSession:
             output_values = {
                 "cod_no": certificate_no,
                 "cod_date": certificate_date,
-                "issued": target_status,
+                "issued": excel_status,
             }
             for key, value in (persisted_overrides or {}).items():
                 if key in cols and key in labels and key not in {"cod_no", "cod_date", "issued"}:
@@ -2012,16 +2113,14 @@ class WorkbookSession:
                 check_cell(cell)
             if tracking_only:
                 updated = _write_tracking_cells(working_data, current, book, cells,
-                                                certificate_no, certificate_date, target_status)
+                                                certificate_no, certificate_date, excel_status)
             else:
                 for key, value in output_values.items():
                     cell = cells[key]
                     cell.value = "" if key == "certificate_weight" and value is None else value
                     if key == "cod_date" and not is_date_format(cell.number_format):
                         cell.number_format = "dd/mm/yy"
-                buffer = BytesIO()
-                book.save(buffer)
-                updated = buffer.getvalue()
+                updated = _save_edited_register(working_data, book, sheet, legacy_mis=original_batches.legacy_mis)
         finally:
             book.close()
 
@@ -2029,7 +2128,7 @@ class WorkbookSession:
         metadata['_pdf_recovery_pending'] = False
         metadata['_recycling_completed'] = False
         metadata['_recycling_status'] = target_status
-        metadata['_aggregate_status'] = None
+        metadata['_aggregate_status'] = excel_status if hdd_statuses else None
         if current.get('external_pdf'):
             metadata['_external_pdf'] = None
         updated = write_details(updated, current['source_sheet'], current['case_id'], metadata)
@@ -2050,8 +2149,9 @@ class WorkbookSession:
         verified = verified_matches[0]
         if (verified["cod_no"] != certificate_no
                 or parse_date(verified["cod_date"]) != certificate_date
-                or status_value(verified["issued"]) != status_value(target_status)):
-            raise ValueError(f"Excel COD, date, or {target_status} status could not be verified; the original workbook was kept.")
+                or status_value(verified["excel_status"]) != status_value(excel_status)
+                or status_value(verified["_recycling_status"]) != status_value(target_status)):
+            raise ValueError(f"Excel COD, date, or {excel_status} status could not be verified; the original workbook was kept.")
         for key, value in (persisted_overrides or {}).items():
             if key in {"supplier", "location", "form6", "reference"} and text(value) != verified.get(key, ""):
                 raise ValueError(f"Excel {key} could not be verified; the original workbook was kept.")
@@ -2622,9 +2722,7 @@ def stage_certificate_details(session, details, validate_cells=True, *, inward_s
                              f'{get_column_letter(final_width)}{end_row}')
                 if table.autoFilter is not None and not table.totalsRowCount:
                     table.autoFilter.ref = table.ref
-        buffer = BytesIO()
-        book.save(buffer)
-        updated = buffer.getvalue()
+        updated = _save_edited_register(session.data, book, sheet, legacy_mis=source_batches.legacy_mis)
     finally:
         book.close()
 

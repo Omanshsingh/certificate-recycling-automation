@@ -135,18 +135,31 @@ def _physical_serial_aliases(data, sheet_name, case_id):
 
 
 def write_details(data, sheet, case_id, details):
-    updates = {key:value for key,value in details.items() if key in KEYS}
-    if not updates:
+    if not KEYS.intersection(details):
         return data
+    return write_details_many(data, [(sheet, case_id, details)])
+
+
+def write_details_many(data, updates_by_inward):
+    """Apply related changes in one pass through the Excel package."""
     saved = read_details(BytesIO(data))
-    key = detail_key(sheet, case_id)
-    aliases = _physical_serial_aliases(data, sheet, case_id)
-    previous = _matching_detail_keys(saved, sheet, case_id, aliases)
-    existing = saved[previous[0]] if previous else {}
-    for old_key in previous:
-        saved.pop(old_key)
-    saved[key] = {**existing, **updates}
-    return _replace_details(data, saved)
+    changed = False
+    for sheet, case_id, details in updates_by_inward:
+        updates = {key:value for key,value in details.items() if key in KEYS}
+        if not updates:
+            continue
+        key = detail_key(sheet, case_id)
+        aliases = _physical_serial_aliases(data, sheet, case_id)
+        previous = _matching_detail_keys(saved, sheet, case_id, aliases)
+        existing = saved[previous[0]] if previous else {}
+        merged = {**existing, **updates}
+        if previous == [key] and merged == existing:
+            continue
+        for old_key in previous:
+            saved.pop(old_key)
+        saved[key] = merged
+        changed = True
+    return _replace_details(data, saved) if changed else data
 
 
 def remove_details(data, sheet, case_id, *, original_data=None):

@@ -1,4 +1,5 @@
 """Original plant schemas, merged borders and hidden certificate settings."""
+from contextlib import closing
 from copy import copy
 from io import BytesIO
 from pathlib import Path
@@ -12,14 +13,145 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Border, Side, Font, PatternFill
 from openpyxl.utils.cell import get_column_letter
 
-from certificate_core import read_batches
+from certificate_core import cod_reservation_rows, read_batches
 from client_intake import stage_new_client
-from workbook_store import WorkbookSession, add_tracking_column, stage_certificate_details
+from prepare_legacy_cod import prepare_legacy_register
+from register_rows import ensure_material_capacity
+from run_certificates import _reserved_sequences, run, workbook_cod_ownership_issue
+from workbook_store import (WorkbookSession, _sheet_member, add_tracking_column, sort_register_by_inward_date,
+                            stage_certificate_details)
 
 
 class RegisterLayoutTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_prepares_an_original_mis_into_one_date_ordered_worksheet(self):
+        from datetime import date
+
+        book = Workbook()
+        completed = book.active
+        completed.title = 'Completed COD'
+        never = book.create_sheet('COD never to be shared')
+        pending = book.create_sheet('Pending COD')
+        headings = ['SN', 'Inward Date', 'Supplier Name', 'Location', 'Item',
+                    'Weight (KG)', 'Form 6 No', 'Total Weight in KG', 'COD No', 'COD Date']
+        for sheet in (completed, never, pending):
+            sheet.append(headings)
+        completed.append([1, date(2026, 4, 1), 'Archive Client', 'Mumbai', 'PC',
+                          3, 'FORM-1', '=SUM(F2:F3)', '0250', date(2026, 4, 2)])
+        completed.append([None, None, None, None, 'Monitor', 2])
+        never.append([3, date(2026, 4, 2), 'Skipped Client', 'Mumbai', 'PC', 3])
+        pending.append([2, date(2026, 4, 3), 'Pending Client', 'Mumbai', 'PC',
+                        3, 'FORM-2', None, '2026040013'])
+        source = self.root / 'Original.xlsx'
+        book.save(source)
+        book.close()
+        original = source.read_bytes()
+        prepared = prepare_legacy_register(source, self.root)
+        self.assertEqual(source.read_bytes(), original)
+        batches = read_batches(BytesIO(prepared))
+        self.assertEqual([(row['case_id'], row['issued'], row['reference']) for row in batches],
+                         [('4', 'N/A', ''), ('5', 'Ready', '2026040013')])
+        self.assertEqual([(row['case_id'], row['cod_no']) for row in batches.archived_records],
+                         [('1', '0250')])
+        with closing(load_workbook(BytesIO(prepared))) as output:
+            self.assertEqual(output.sheetnames, ['Plant 1'])
+            self.assertEqual(output.active['J2'].value, '=SUM(H2:H3)')
+            self.assertTrue({'A2:A3', 'C2:C3'} <= {str(area) for area in output.active.merged_cells.ranges})
+
+    def test_single_sheet_mis_keeps_archived_rows_out_of_the_queue(self):
+        from datetime import date
+
+        book = Workbook()
+        sheet = book.active
+        sheet.append(['SN', 'Inward Date', 'Supplier Name', 'Location', 'Item', 'Weight (KG)',
+                      'Form 6 No', 'Reference Number', 'Legacy COD Source', 'COD No',
+                      'COD Date', 'Certificate Issued', 'Total Weight in KG'])
+        sheet.append([1, date(2026, 4, 1), 'Archived Company', 'Mumbai', 'PC', 3,
+                      'FORM-1', 'REF-1', 'Completed COD', '0240', None, 'Archived Completed'])
+        sheet.append([None, None, None, None, 'PC accessories', 1])
+        sheet['M2'] = '=SUM(F2:F3)'
+        sheet.append([7, date(2026, 4, 4), 'Pending Company', 'Mumbai', 'PC', 4,
+                      'FORM-7', 'REF-7', 'Pending COD', None, None, 'Ready'])
+        sheet['M4'] = '=SUM(F4:F4)'
+        sheet.append([8, date(2026, 4, 3), 'Skipped Company', 'Mumbai', 'PC', 5,
+                      None, None, 'COD never to be shared', None, None, 'N/A'])
+        stream = BytesIO()
+        book.save(stream)
+        book.close()
+        parsed = read_batches(stream)
+        self.assertEqual([(row['case_id'], row['issued']) for row in parsed], [('7', 'Ready'), ('8', 'N/A')])
+        self.assertEqual(parsed.archived_serials, {1})
+        reservations = list(cod_reservation_rows(parsed, 'plant1'))
+        self.assertEqual(_reserved_sequences(reservations, {}, self.root / 'Certificates', inventory={'entries': []}),
+                         {240})
+        self.assertEqual(parsed.row_issues, [])
+        path = self.root / 'Only plant.xlsx'
+        path.write_bytes(stream.getvalue())
+        report = {}
+        run([path, ''], self.root, as_of=date(2026, 5, 1), check_only=True,
+            read_only_preflight=True, progress=None, report_sink=report)
+        self.assertTrue(report['scan_complete'])
+        self.assertEqual(report['observed_sources'], ['plant1'])
+        self.assertEqual([(row['sn'], row['historical_archive']) for row in report['rows']],
+                         [('1', True), ('7', False), ('8', False)])
+        ordered = sort_register_by_inward_date(stream.getvalue())
+        with closing(load_workbook(BytesIO(ordered))) as reopened:
+            self.assertEqual(reopened.active['A2'].value, 1)
+            self.assertEqual(reopened.active['A4'].value, 8)
+            self.assertEqual(reopened.active['M2'].value, '=SUM(F2:F3)')
+            self.assertEqual(reopened.active['M5'].value, '=SUM(F5:F5)')
+            merged = {str(area) for area in reopened.active.merged_cells.ranges}
+            self.assertIn('A2:A3', merged)
+            self.assertIn('C2:C3', merged)
+            self.assertNotIn('E2:E3', merged)
+            self.assertEqual(reopened.active['E3'].value, 'PC accessories')
+
+    def test_legacy_mis_refresh_keeps_archives_and_reserves_old_cod(self):
+        from datetime import date
+
+        book = Workbook()
+        pending = book.active
+        pending.title = 'Pending COD'
+        completed = book.create_sheet('Completed COD')
+        never = book.create_sheet('COD never to be shared')
+        headings = ['SN', 'Inward Date', 'Supplier Name', 'Location', 'Item', 'Weight (KG)',
+                    'Form 6 No', 'Reference Number', 'Comments', 'Transporter/Vehicle Details',
+                    'Docket No./Vehicle No', 'Weight Slip/Scale Weight', 'COD No', 'COD Date']
+        for sheet in (completed, never, pending):
+            sheet.append(headings)
+        completed.append([1, date(2026, 4, 1), 'Completed Company', 'Mumbai', 'PC', '=SUM(A2)',
+                          'FORM-1', 'REF-1', None, None, None, None, '0240', date(2026, 4, 2)])
+        never.append([2, date(2026, 4, 2), 'Skipped Company', 'Mumbai', 'PC', 3])
+        pending.cell(1, 15, 'Certificate Issued')
+        pending.append([7, date(2026, 4, 3), 'Pending Company', 'Mumbai', 'PC', 3, 'FORM-7', 'REF-7'])
+        pending.append([2, date(2026, 4, 2), 'Skipped Company', 'Mumbai', 'PC', 3] + [None] * 8 + ['N/A'])
+        path = self.root / 'Legacy.xlsx'
+        book.save(path)
+        book.close()
+        original = path.read_bytes()
+        with WorkbookSession(path, self.root / 'backups') as session:
+            session.ensure_alert_formatting('Pending COD', as_of=date(2026, 5, 1),
+                                            root=self.root, plant='plant1')
+        parsed = read_batches(path)
+        self.assertEqual([(row['case_id'], row['issued']) for row in parsed], [('7', 'Ready'), ('2', 'N/A')])
+        self.assertEqual(parsed.archived_serials, {1, 2})
+        reservations = list(cod_reservation_rows(parsed, 'plant1'))
+        self.assertEqual(_reserved_sequences(reservations, {}, self.root / 'Certificates', inventory={'entries': []}),
+                         {240})
+        self.assertIn('archived sheet "Completed COD"', workbook_cod_ownership_issue(
+            {'case_id': '7', 'source_id': 'plant1', 'cod_no': '240'}, reservations))
+        with WorkbookSession(path, self.root / 'backups') as session:
+            edited, verified = stage_certificate_details(
+                session, dict(parsed[0], reference='REF-UPDATED', cod_date=date(2026, 5, 1)))
+        self.assertEqual(verified['reference'], 'REF-UPDATED')
+        self.assertEqual(verified['cod_date'], date(2026, 5, 1))
+        expanded = ensure_material_capacity(edited, '7', 2)
+        self.assertEqual(read_batches(BytesIO(expanded))[1]['source_row'], 4)
+        with ZipFile(BytesIO(original)) as before, ZipFile(BytesIO(expanded)) as after:
+            for title in ('Completed COD', 'COD never to be shared'):
+                self.assertEqual(before.read(_sheet_member(before, title)), after.read(_sheet_member(after, title)))
 
     def source(self, plant):
         path = self.root / f'Plant {plant}.xlsx'

@@ -17,19 +17,23 @@ import uuid
 import json
 
 from certificate_core import (
+    aggregate_inward_status,
     certificate_layout,
     certificate_number,
     certificate_reminder_due,
+    checked_recycling_status,
+    cod_reservation_rows,
     make_certificate,
     inward_details_complete,
     number,
     parse_date,
     read_batches,
+    recycling_issuance_issues,
     source_value_issues,
     status_value,
 )
 from workbook_store import LockBusyError, WorkbookSession, WorkbookSnapshot, stage_certificate_details
-from workflow_support import Report, load_settings, run_lock, operation_error_message
+from workflow_support import Report, load_settings, run_lock, operation_error_message, workbook_slots
 from app_paths import resource
 from certificate_templates import TEMPLATE_ROOT, template_id, validate_fields, layout_warnings
 from certificate_inventory import (scan_inventory, cod_conflicts, verify_publication,
@@ -110,7 +114,9 @@ def workbook_cod_ownership_issue(batch, batches, manual_records=()):
                              for value in other.get('reserved_cod_numbers', ()))
         if key != own and (cod_identity(other.get('cod_no')) == identity or reserved_match):
             plant = str(other.get('source_id') or '').replace('plant', 'Plant ')
-            if other.get('_unassigned_excel_row'):
+            if other.get('_archived_excel_row'):
+                owners.append(f'{plant}, archived sheet "{other.get("source_sheet")}", row {other.get("source_row")}')
+            elif other.get('_unassigned_excel_row'):
                 owners.append(f'{plant}, sheet "{other.get("source_sheet")}", row {other.get("source_row")} (no Serial Number)')
             else:
                 owners.append(f'{plant}, sheet "{other.get("source_sheet")}", row {other.get("source_row")} '
@@ -185,20 +191,19 @@ def _read_sources(paths, sessions, report):
                         'source_sheet': issue.get('sheet'), 'source_row': issue.get('row')},
                        'needs_review', detail, issue_code='excel_row_unassigned',
                        warnings=[detail], system_alert=True)
-            report.reserved_cod_numbers.extend(issue.get('reserved_cod_numbers', ()))
-            if issue.get('reserved_cod_numbers'):
-                report.unassigned_rows.append({
-                    'case_id': '', 'source_id': source_id, 'source_sheet': issue.get('sheet'),
-                    'source_row': issue.get('row'),
-                    'reserved_cod_numbers': list(issue['reserved_cod_numbers']),
-                    '_unassigned_excel_row': True,
-                })
+        reservations = list(cod_reservation_rows(parsed, source_id))
+        report.cod_reservations.extend(reservations)
+        for row in reservations:
+            report.reserved_cod_numbers.extend(row['reserved_cod_numbers'])
         for batch in source_batches:
             batch.update(source_id=source_id, source_path=str(path))
             if isinstance(sessions[index - 1], WorkbookSnapshot):
                 batch['_workbook_read_only'] = True
             batches.append(batch)
-    report.scan_complete = len(report.observed_sources) == 2
+        for archived in parsed.archived_records:
+            report.add(dict(archived, source_id=source_id, source_path=str(path)),
+                       'completed', 'Archived completed COD.')
+    report.scan_complete = len(report.observed_sources) == sum(path is not None for path in paths)
     return batches
 
 
@@ -468,11 +473,16 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
         report.result_sink = report_sink
         finish_stage('recovery')
         try:
-            paths = [Path(path).expanduser().resolve() for path in workbook_paths]
-            if len(paths) != 2 or any(not str(path) for path in paths):
-                raise ValueError("Select the Plant 1 and Plant 2 Excel files in Settings.")
-            if paths[0] == paths[1] or (paths[0].is_file() and paths[1].is_file() and paths[0].samefile(paths[1])):
+            paths = workbook_slots(workbook_paths)
+            if not any(paths):
+                raise ValueError("Connect a plant workbook in Settings.")
+            requested = [selected] if selected else selected_keys or ()
+            if any(paths[int(plant[-1]) - 1] is None for plant, _ in requested):
+                raise ValueError("A selected record is from a disconnected plant.")
+            if all(paths) and (paths[0] == paths[1]
+                               or (paths[0].is_file() and paths[1].is_file() and paths[0].samefile(paths[1]))):
                 raise ValueError("Plant 1 and Plant 2 must be two different Excel files.")
+            only_plant = None if all(paths) else ('plant1' if paths[0] else 'plant2')
 
             backup_dir = root / "Data" / "Workbook Backups"
             output_folder = root / "Certificates"
@@ -480,6 +490,9 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
             with ExitStack() as stack:
                 sessions = []
                 for index, path in enumerate(paths, 1):
+                    if path is None:
+                        sessions.append(None)
+                        continue
                     try:
                         if read_only_preflight:
                             session = stack.enter_context(WorkbookSnapshot(path))
@@ -508,7 +521,7 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                 finish_stage('certificate_inventory')
                 if check_only and not read_only_preflight and details is None:
                     from certificate_drafts import read_register
-                    from hdd_workbook import (hdd_repair_matches_inward, hdd_uses_main_row,
+                    from hdd_workbook import (hdd_repair_matches_inward, hdd_uses_main_row, linked_hdd_matches_workbook,
                                               recover_hdd_tracking_link, stage_hdd_tracking)
                     batches_by_plant = {}
                     for record in read_register(root)['records']:
@@ -529,6 +542,8 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                                     by_serial.setdefault(str(batch['case_id']).strip().casefold(), batch)
                                 batches_by_plant[plant] = by_serial
                             source = batches_by_plant[plant].get(str(link.get('case_id')).strip().casefold())
+                            if only_plant and (source is None or not linked_hdd_matches_workbook(source, hdd)):
+                                continue
                             if source is None:
                                 repaired = recover_hdd_tracking_link(
                                     session, list(batches_by_plant[plant].values()), record, issued_date)
@@ -575,9 +590,9 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                 history = {(entry.get('plant'), str(entry.get('key')).strip().casefold()): entry
                            for entry in audit_records(root)
                            if entry.get('source_kind') == 'workbook' and entry.get('state') == 'complete'}
-                from certificate_drafts import read_register
+                from certificate_drafts import linked_hdd_statuses_by_inward, read_register
                 manual_records = read_register(root)['records']
-                ownership_batches = [*batches, *report.unassigned_rows]
+                ownership_batches = [*batches, *report.cod_reservations]
                 for batch in batches:
                     receipt = history.get((batch['source_id'], batch['case_id'].strip().casefold()))
                     conflict = workbook_receipt_conflict(batch, receipt)
@@ -588,7 +603,7 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                         batch['record_identity_conflict'] = conflict
                         batch['blocking_issues'].append(conflict)
                 if not report.scan_complete:
-                    report.add({}, "needs_review", "Certificate creation is paused. Connect and check both plant files in Settings, then refresh. This prevents duplicate COD numbers.",
+                    report.add({}, "needs_review", "Certificate creation is paused. Check the connected workbooks in Settings, then refresh.",
                                issue_code="source_unavailable", system_alert=True)
                     for batch in batches:
                         batch['_issuance_blocked'] = True
@@ -597,7 +612,7 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                         if existing:
                             batch.update(pdf_filename=existing.name, pdf_relative_path=existing.relative_to(output_folder).as_posix())
                         report.add(batch, 'source_check_incomplete',
-                                   'This company was loaded. Certificate creation is paused until both plant files can be checked.',
+                                   'This company was loaded. Certificate creation is paused until the connected workbooks can be checked.',
                                    warnings=source_value_issues(batch, as_of))
                     finish_stage('partial_queue')
                     return report.finish()
@@ -647,6 +662,12 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                 mark_conflicts(batches, manual_records)
                 renumbered = False
                 finish_stage('validation')
+                linked_records = manual_records
+                if only_plant:
+                    from hdd_workbook import records_linked_to_workbook
+                    linked_records = records_linked_to_workbook(manual_records, only_plant, batches)
+                hdd_statuses = (linked_hdd_statuses_by_inward(root, linked_records, as_of)
+                                if not read_only_preflight else {})
                 for index, batch in enumerate(batches):
                     if plants is not None and batch["source_id"] not in plants:
                         continue
@@ -658,7 +679,8 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                         session = sessions[int(plant[-1]) - 1]
                         can_renumber = check_only and selected is None and selected_keys is None
                         session.ensure_alert_formatting(batch['source_sheet'], plant_batches, as_of,
-                                                        root=root if can_renumber else None, plant=plant)
+                                                        root=root if can_renumber else None, plant=plant,
+                                                        hdd_statuses_by_inward=hdd_statuses)
                         renumbered |= before_numbers != [row['case_id'] for row in plant_batches]
                         order_warning = session.order_warning
                         if order_warning:
@@ -688,14 +710,17 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                         continue
                     if limit is not None and ready_count >= limit and not check_only:
                         break
-                    recycling_state = status_value(batch.get("_recycling_status", batch.get("issued")))
+                    group_key = (batch['source_id'], str(batch['case_id']).strip().casefold())
+                    inward_hdd_statuses = hdd_statuses.get(group_key, ['alert'] if batch.get('hdd_cod_no') else [])
+                    recycling_state = (checked_recycling_status(batch, as_of) if details is None
+                                       else status_value(batch.get("_recycling_status", batch.get("issued"))))
                     state = recycling_state
                     if batch.get('duplicate_serial_number') or batch.get('record_identity_conflict'):
                         batch['_issuance_blocked'] = True
                         report.add(batch, 'needs_review', ' '.join(batch['blocking_issues']),
                                    warnings=batch['blocking_issues'], system_alert=True)
                         continue
-                    if check_only and state == 'completed' and _linked_hdd_pending(batch, manual_records):
+                    if check_only and state == 'completed' and _linked_hdd_pending(batch, linked_records):
                         # The app keeps Recycling's per-certificate state. Excel's
                         # shared cell is reconciled separately to the lagging state.
                         batch['recycling_completed'] = True
@@ -704,7 +729,10 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                     if (batch.get('_workbook_read_only') or read_only_preflight) and state in {'blank', 'ready', 'alert'}:
                         # Effective status only: the saved Excel cell remains
                         # untouched until a write can safely acquire its lock.
-                        state = 'ready' if inward_details_complete(batch, as_of) else 'alert'
+                        if details is None:
+                            state = checked_recycling_status(batch, as_of)
+                        else:
+                            state = 'ready' if inward_details_complete(batch, as_of) else 'alert'
                     batch["_effective_certificate_status"] = state
                     age = (as_of - batch["inward_date"]).days if batch.get("inward_date") else None
                     due = certificate_reminder_due(batch, as_of, days=25)
@@ -714,7 +742,7 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                         report.add(batch, "not_applicable", "N/A — no certificate is required.")
                         continue
                     if state == "alert":
-                        issues = source_value_issues(batch, as_of)
+                        issues = recycling_issuance_issues(batch, as_of)
                         detail = ("This row has issues to fix before it can be created: " + "; ".join(issues)
                                   if issues else
                                   "This row is marked Alert. Review the inward, then choose Ready or N/A in Excel.")
@@ -747,13 +775,15 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                             continue
                         try:
                             if not (batch.get('_workbook_read_only') or read_only_preflight):
+                                excel_status = aggregate_inward_status('Ready', inward_hdd_statuses)
                                 sessions[int(batch["source_id"][-1]) - 1].set_issued_status(
                                     batch["case_id"], batch["source_sheet"], batch["source_row"],
-                                    batch["cod_no"], batch["issued"], "Ready",
-                                    metadata={'_recycling_completed': False},
+                                    batch["cod_no"], batch["issued"], excel_status,
+                                    metadata={'_recycling_completed': False, '_recycling_status': 'Ready',
+                                              '_aggregate_status': excel_status if inward_hdd_statuses else None},
                                 )
+                                batch['issued'] = batch['excel_status'] = excel_status
                             batch['recycling_completed'] = False
-                            batch["issued"] = "Ready"
                             batch["_effective_certificate_status"] = state = "ready"
                             batch["_missing_pdf"] = True
                         except Exception as exc:
@@ -843,8 +873,10 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                             automatic_cod = reviewed_cod
                         cod = row_cod or automatic_cod
                         cod_owners = []
-                        for owner in batches:
-                            if cod_identity(owner.get("cod_no")) == cod_identity(cod):
+                        for owner in ownership_batches:
+                            if (cod_identity(owner.get("cod_no")) == cod_identity(cod)
+                                    or any(cod_identity(value) == cod_identity(cod)
+                                           for value in owner.get("reserved_cod_numbers", ()))):
                                 cod_owners.append(owner)
                         custom_register = root / "Data" / "Custom Certificates.json"
                         if custom_register.is_file():
@@ -958,11 +990,13 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                                                         staged_data=staged_data if update_excel else None,
                                                         deferred_form6=deferred_form6,
                                                         deferred_reference=deferred_reference,
-                                                        allow_reissue=True, new_batch=original_form_batch is None)
+                                                        allow_reissue=True, new_batch=original_form_batch is None,
+                                                        hdd_statuses=inward_hdd_statuses)
                             else:
                                 backup = session.commit(source_batch, cod, issued_date, target_status="Generated",
                                                         overrides=overrides if selected and
-                                                        (source_batch["source_id"], str(source_batch["case_id"])) == selected else None)
+                                                        (source_batch["source_id"], str(source_batch["case_id"])) == selected else None,
+                                                        hdd_statuses=inward_hdd_statuses)
                             workbook_committed = True
                             try:
                                 transaction.mark_source_committed()
@@ -989,13 +1023,14 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
 
                         batch["cod_no"] = cod
                         batch["cod_date"] = issued_date
-                        batch["issued"] = "Generated"
+                        issued_excel_status = aggregate_inward_status('Generated', inward_hdd_statuses)
+                        batch["issued"] = batch["excel_status"] = issued_excel_status
                         batch['pdf_filename'] = destination.name
                         batch["_effective_certificate_status"] = "generated"
                         report.created += 1
                         if sequence := _series_sequence(cod, settings):
                             reserved.add(sequence)
-                        detail = f"Generated {destination.name}; Excel was updated to COD {cod}, {issued_date:%d.%m.%Y}, Generated. Send it manually, then mark Completed."
+                        detail = f"Generated {destination.name}; Excel was updated to COD {cod}, {issued_date:%d.%m.%Y}, {issued_excel_status}. Send it manually, then mark Completed."
                         if remove_inward:
                             detail = f'Generated {destination.name}; the selected inward was removed from Excel. The PDF is kept in the local certificate register. Send it manually, then mark Completed.'
                         if issues:

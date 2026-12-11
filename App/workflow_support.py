@@ -17,7 +17,7 @@ from tkinter import messagebox
 import uuid
 
 from app_paths import resource
-from certificate_core import ALIASES, certificate_reminder_due, parse_date, read_batches, status_value
+from certificate_core import ALIASES, certificate_reminder_due, parse_date, read_batches, recycling_issuance_issues, status_value
 from workbook_store import LockBusyError, exclusive_file
 
 
@@ -79,6 +79,21 @@ def load_settings(root):
     return settings
 
 
+def workbook_slots(values):
+    """Keep plant positions even when one plant is disconnected."""
+    if len(values) > 2:
+        raise ValueError("Choose at most one workbook for each plant.")
+    paths = [Path(value).expanduser().resolve() if value and str(value).strip() else None for value in values]
+    return (paths + [None, None])[:2]
+
+
+def workbook_for_plant(paths, plant):
+    path = paths[int(plant[-1]) - 1]
+    if path is None:
+        raise ValueError(f"Plant {plant[-1]} has no connected workbook.")
+    return path
+
+
 def save_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -130,7 +145,7 @@ class Report:
         self.created = 0
         self.maintenance_notes = []
         self.reserved_cod_numbers = []
-        self.unassigned_rows = []
+        self.cod_reservations = []
 
     def add(self, batch, outcome, detail, issue_code=None, system_alert=False, warnings=None, **_legacy):
         is_system = not str(batch.get('case_id') or '').strip()
@@ -142,6 +157,9 @@ class Report:
                            if batch.get('_workbook_read_only') or batch.get('_preflight_read_only') else 'Excel was changed to Ready.')
             if batch.get('pdf_recovery_pending'):
                 status_note = 'Still Ready to recreate.'
+            elif batch.get('excel_status') == 'Alert' and not any(
+                    batch.get(key) for key in ('_workbook_read_only', '_preflight_read_only')):
+                status_note = 'Ready to recreate. Excel shows Alert for the inward.'
             detail = f"PDF missing from Certificates: {status_note} {recovery} {detail}"
             system_alert = True
         raw_date = batch.get('raw_inward_date', batch.get("inward_date"))
@@ -202,6 +220,7 @@ class Report:
             'duplicate_serial_number': bool(batch.get('duplicate_serial_number')),
             'record_identity_conflict': batch.get('record_identity_conflict', ''),
             'workbook_read_only': bool(batch.get('_workbook_read_only')),
+            'historical_archive': bool(batch.get('historical_archive')),
             "outcome": outcome,
             "detail": detail,
             "certificate_no": str(batch.get("cod_no", "") or ""),
@@ -231,7 +250,8 @@ class Report:
 
     def add_saved_inward(self, batch, outcome, detail):
         # Saving an inward does not require the identifiers needed to issue its PDF.
-        warnings = []
+        warnings = (recycling_issuance_issues(batch, self.as_of)
+                    if status_value(batch.get('_effective_certificate_status', batch.get('issued'))) == 'alert' else [])
         if outcome == 'ready':
             if batch.get('certificate_type', 'standard') == 'standard' and not batch.get('form6'):
                 warnings.append('Form 6 number is required to create the certificate.')
@@ -278,7 +298,7 @@ class Report:
         lines = [
             f"Mode: {self.mode}",
             f"Completed: {result['completed_at']}",
-            f"Both plant files checked: {'Yes' if self.scan_complete else 'No'}",
+            f"Connected plant files checked: {'Yes' if self.scan_complete else 'No'}",
             f"PDF certificates generated: {self.created}",
             f"Rows needing attention: {needs_review}",
             "",

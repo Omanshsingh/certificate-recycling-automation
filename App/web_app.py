@@ -22,17 +22,18 @@ import uuid
 import shutil
 
 from app_paths import DATA_ROOT
-from certificate_core import (batch_content, inward_details_complete, number, parse_date,
+from certificate_core import (batch_content, checked_recycling_status, cod_reservation_rows, inward_details_complete, number, parse_date,
                                aggregate_inward_status, read_batches, source_value_issues, status_value, text,
                                supplier_is_always_not_applicable)
 from run_certificates import run, find_certificate, workbook_cod_ownership_issue
 from workbook_store import LockBusyError, update_issued_status, WorkbookSession, WorkbookSnapshot, stage_certificate_details
-from workbook_metadata import read_details, lookup_details
+from workbook_metadata import read_details, lookup_details, write_details
 from workflow_support import Report, load_settings, open_excel_record, open_excel_workbook, save_json, operation_error_message
+from workflow_support import workbook_for_plant, workbook_slots
 from zipfile import BadZipFile
 from certificate_drafts import (clean_details, save_draft, generate_draft, complete_draft,
                                 prepare_certificate, manual_rows, material_items, reconcile_manual,
-                                read_register, current_record_pdf)
+                                read_register, current_record_pdf, linked_hdd_statuses_by_inward)
 from certificate_templates import template_specs, make_template_certificate, obsolete_template_warning, display_values, current_warnings
 from pypdf import PdfReader
 from openpyxl.utils.exceptions import InvalidFileException
@@ -163,6 +164,38 @@ def cached_workspace_state(expected_revision):
             and cached[0] == expected_revision):
         return copy.deepcopy(cached[1])
     return None
+
+
+def project_linked_hdd_companies(rows):
+    """Use the current Excel company for display and review of linked HDD records."""
+    linked = []
+    for index, row in enumerate(rows):
+        link = row.get('destruction_source')
+        if (row.get('source_kind') == 'manual' and row.get('certificate_type') == 'destruction'
+                and isinstance(link, dict) and not link.get('record_id') and not row.get('detached_inward')):
+            linked.append((index, link))
+    if not linked:
+        return rows
+
+    def inward_key(plant, sn):
+        sn = str(sn or '').strip().casefold()
+        return (plant, sn) if sn and plant in {'plant1', 'plant2'} else None
+
+    inwards = {}
+    for row in rows:
+        if row.get('source_kind') != 'workbook':
+            continue
+        key = inward_key(row.get('plant'), row.get('sn'))
+        if key:
+            valid = not (row.get('duplicate_serial_number') or row.get('record_identity_conflict'))
+            inwards[key] = row.get('supplier') if valid and key not in inwards else None
+
+    projected = list(rows)
+    for index, link in linked:
+        supplier = inwards.get(inward_key(link.get('plant'), link.get('case_id')))
+        if isinstance(supplier, str):
+            projected[index] = dict(rows[index], supplier=supplier, linked_excel_supplier=supplier)
+    return projected
 
 
 def merge_workbook_report(expected_revision, report, *, preserve_unmentioned=False):
@@ -385,7 +418,8 @@ def workbook_check_stamp(paths):
         if tracked.exists():
             stamp.append(('tracking', tracked.name, file_signature(tracked)))
     for path in paths:
-        stamp.append(('workbook', str(path), file_signature(path)))
+        if path is not None:
+            stamp.append(('workbook', str(path), file_signature(path)))
     folder = ROOT / 'Certificates'
     if folder.is_dir():
         for path in sorted(folder.rglob('*'), key=lambda item: item.as_posix().casefold()):
@@ -435,14 +469,40 @@ def check_workbook_changes():
 
 def configured_paths(settings=None, allow_unavailable=False):
     settings = settings or load_settings(ROOT)
-    if not all(value.strip() for value in settings['workbook_paths']):
-        raise ValueError('Connect both plant Excel files in Settings to use Excel records.')
-    paths = [Path(value).expanduser().resolve() for value in settings["workbook_paths"]]
-    if len(paths) != 2 or (not allow_unavailable and not all(path.is_file() for path in paths)):
-        raise ValueError("Choose the Plant 1 and Plant 2 workbooks in Settings first.")
-    if paths[0] == paths[1] or (paths[0].is_file() and paths[1].is_file() and paths[0].samefile(paths[1])):
+    paths = workbook_slots(settings['workbook_paths'])
+    if not any(paths):
+        raise ValueError('Connect a plant workbook in Settings to use Excel records.')
+    if not allow_unavailable and any(path is not None and not path.is_file() for path in paths):
+        raise ValueError('A connected workbook could not be found. Check its path in Settings.')
+    if all(paths) and (paths[0] == paths[1]
+                       or (paths[0].is_file() and paths[1].is_file() and paths[0].samefile(paths[1]))):
         raise ValueError("Plant 1 and Plant 2 must use different workbooks.")
     return paths
+
+
+def workbook_display_scope(state, slots):
+    connected = {f'plant{index}': path for index, path in enumerate(slots, 1) if path is not None}
+    if len(connected) != 1:
+        return state
+    rows = [row for row in state['rows'] if row.get('source_kind') != 'manual'
+            and row.get('plant') in connected and row.get('file')
+            and Path(row['file']).resolve() == connected[row['plant']]]
+    scoped = dict(state, rows=rows)
+    if isinstance(state.get('certificate_inventory'), dict):
+        inventory = state['certificate_inventory']
+        linked_pdfs = {row['pdf_relative_path'].casefold() for row in rows if row.get('pdf_relative_path')}
+        scoped['certificate_inventory'] = dict(
+            inventory, entries=[entry for entry in inventory.get('entries', ())
+                                if entry['path'].casefold() in linked_pdfs], warnings=[])
+    return scoped
+
+
+def workbook_history_scope(history, slots):
+    connected = [path for path in slots if path is not None]
+    if len(connected) != 1:
+        return history
+    return [entry for entry in history if entry.get('source_kind') == 'workbook'
+            and entry.get('source_path') and Path(entry['source_path']).resolve() == connected[0]]
 
 
 class ClientAddRequestEnded(ValueError):
@@ -477,7 +537,7 @@ def add_client(body):
         signature['data_destruction_needed'] = True
     journal_path = ROOT / 'Data' / 'Client Additions' / f'{request_id}.json'
     paths = configured_paths(allow_unavailable=True)
-    path = paths[int(plant[-1]) - 1]
+    path = workbook_for_plant(paths, plant)
     serial_changes = {}
     ordering_warning = ''
     serial_order_kept = False
@@ -566,10 +626,10 @@ def add_client(body):
             except OSError:
                 pass  # A retry can find the existing linked request.
     added_at = remember_workbook_added_at(plant, batch['case_id'], journal.get('created_at'), path)
+    status = checked_recycling_status(batch)
     row_batch = dict(batch, source_id=plant, source_path=str(path),
-                     _effective_certificate_status=batch.get('issued', ''), added_at=added_at)
+                     _effective_certificate_status=status, added_at=added_at)
     report = Report(ROOT, date.today(), 'Add client', publish_latest=False)
-    status = status_value(batch['issued'])
     outcome = 'not_applicable' if status == 'na' else 'ready' if status == 'ready' else 'needs_review'
     report.add_saved_inward(row_batch, outcome, 'Client added to Excel.')
     report.rows[0]['added_at'] = added_at
@@ -603,6 +663,7 @@ def add_client(body):
                 state = {'rows':[], 'scan_complete':False}
             state = dict(state, setup_warning=f'Client added to Excel, but the dashboard could not refresh: {exc}. Refresh before adding it again.')
     if journal.get('destruction_record_id'):
+        _sync_linked_recycling_completion(journal['destruction_record_id'])
         state = merge_manual_record_state(None, journal['destruction_record_id'], state) or state
     return {'client_added':True, 'client':{'plant':plant, 'sn':batch['case_id'],
             'supplier':batch['supplier'], 'status':status, 'certificate_scope':certificate_scope},
@@ -763,8 +824,11 @@ def workspace_state(recheck_obsolete=True, inventory=None):
     except LockBusyError:
         refresh_pending = True
         WORKBOOK_CHECK_STAMPS.pop(str(ROOT), None)
-    if not any(value.strip() for value in load_settings(ROOT)['workbook_paths']):
+    slots = workbook_slots(load_settings(ROOT)['workbook_paths'])
+    connected = {f'plant{index}': path for index, path in enumerate(slots, 1) if path is not None}
+    if not connected:
         return disconnected_workbook_state()
+    workbook_only = len(connected) == 1
     report = latest_result()
     reset_path = ROOT / 'Data' / 'History Reset.json'
     report['history_reset'] = json.loads(reset_path.read_text(encoding='utf-8')).get('id', '') if reset_path.exists() else ''
@@ -781,9 +845,15 @@ def workspace_state(recheck_obsolete=True, inventory=None):
     inventory = inventory if isinstance(inventory, dict) else scan_inventory(ROOT)
     history = audit_records(ROOT)
     workbook_rows = [row for row in report['rows'] if row.get('source_kind') != 'manual']
-    rows = current_pdf_rows(workbook_rows + manual_rows(ROOT, history=history), inventory=inventory, history=history)
+    if workbook_only:
+        workbook_rows = workbook_display_scope({'rows': workbook_rows}, slots)['rows']
+        report['scan_complete'] = report.get('scan_complete') is True and set(
+            report.get('observed_sources', ())) == set(connected)
+    local_rows = [] if workbook_only else manual_rows(ROOT, history=history)
+    rows = current_pdf_rows(workbook_rows + local_rows, inventory=inventory, history=history)
     if recheck_obsolete and not refresh_pending:
-        missing_pdf = any(row.get('certificate_status') in {'generated', 'generated_manual', 'completed'}
+        missing_pdf = any(not row.get('historical_archive')
+                          and row.get('certificate_status') in {'generated', 'generated_manual', 'completed'}
                           and row.get('outcome') != 'needs_review' and not row.get('pdf_filename')
                           for row in rows[:len(workbook_rows)])
         obsolete_template = any(
@@ -803,12 +873,12 @@ def workspace_state(recheck_obsolete=True, inventory=None):
     if refresh_pending:
         report['refresh_pending'] = True
     attach_client_added_times(rows, scan_complete=report.get('scan_complete') is True and not refresh_pending)
-    return report
+    return workbook_display_scope(report, slots)
 
 
 def rebuild_history_state():
     """Rebuild the dashboard after cleanup without rewriting the Excel files."""
-    if not all(value.strip() for value in load_settings(ROOT)['workbook_paths']):
+    if not any(value.strip() for value in load_settings(ROOT)['workbook_paths']):
         return refresh()
     paths = configured_paths(load_settings(ROOT))
     before = workbook_check_stamp(paths)
@@ -844,6 +914,9 @@ def current_pdf_rows(rows, *, inventory=None, history=None):
         row.pop('has_issued_certificate', None)
         row.pop('last_certificate_details', None)
         row.pop('uploaded_pdf_sha256', None)
+        if row.get('historical_archive'):
+            result.append(row)
+            continue
         source_kind = row.get('source_kind', 'workbook')
         if source_kind == 'workbook' and row.get('duplicate_serial_number'):
             # A shared Serial Number cannot safely identify either inward's
@@ -943,25 +1016,15 @@ def issued_workbook_cod_issue(source, plant, paths, target_batches, receipt=None
     if not receipt and inward_recycling_status(source) not in {'generated', 'generated_manual', 'completed'}:
         return ''
     batches = [dict(batch, source_id=plant) for batch in target_batches]
-    for issue in getattr(target_batches, 'row_issues', ()):
-        if issue.get('reserved_cod_numbers'):
-            batches.append({'case_id': '', 'source_id': plant,
-                            'source_sheet': issue.get('sheet'), 'source_row': issue.get('row'),
-                            'reserved_cod_numbers': list(issue['reserved_cod_numbers']),
-                            '_unassigned_excel_row': True})
+    batches.extend(cod_reservation_rows(target_batches, plant))
     for index, path in enumerate(paths, 1):
         other_plant = f'plant{index}'
-        if other_plant == plant:
+        if path is None or other_plant == plant:
             continue
         try:
             parsed = read_batches(path)
             batches.extend(dict(batch, source_id=other_plant) for batch in parsed)
-            for issue in getattr(parsed, 'row_issues', ()):
-                if issue.get('reserved_cod_numbers'):
-                    batches.append({'case_id': '', 'source_id': other_plant,
-                                    'source_sheet': issue.get('sheet'), 'source_row': issue.get('row'),
-                                    'reserved_cod_numbers': list(issue['reserved_cod_numbers']),
-                                    '_unassigned_excel_row': True})
+            batches.extend(cod_reservation_rows(parsed, other_plant))
         except (OSError, ValueError, BadZipFile, InvalidFileException):
             # Actual issuance still requires both numbering sources. Completion
             # can verify its existing receipt while another file is unavailable.
@@ -983,7 +1046,7 @@ def workbook_form(body, details, paths, *, saving=False):
     if body.get('source_sn') is not None and (
             str(body['source_sn']) != selected[1] or body.get('source_plant') != selected[0]):
         raise ValueError('The selected Serial Number and plant cannot be changed. Open the correct record instead.')
-    source_batches = read_batches(paths[int(selected[0][-1]) - 1])
+    source_batches = read_batches(workbook_for_plant(paths, selected[0]))
     matches = [batch for batch in source_batches
                if str(batch['case_id']).strip().casefold() == selected[1].casefold()]
     if len(matches) > 1:
@@ -1090,7 +1153,7 @@ def workbook_form(body, details, paths, *, saving=False):
     elif source_state != 'ready':
         raise ValueError('This inward is marked ' + (source.get('issued') or 'with an unknown status') + '. Choose Ready in Excel before creating its first certificate.')
     # Check normalized staged values so harmless date/number formatting is accepted.
-    with WorkbookSnapshot(paths[int(selected[0][-1]) - 1]) as session:
+    with WorkbookSnapshot(workbook_for_plant(paths, selected[0])) as session:
         _, proposed = stage_certificate_details(session, details, validate_cells=False)
     protected = ('supplier', 'location', 'inward_date', 'form6', 'reference', 'cod_no', 'certificate_weight')
     for key in protected:
@@ -1267,7 +1330,7 @@ def preview_certificate(body):
         paths = configured_paths()
         # Use the same staged material rows as final generation. Preview never
         # writes them, and corrections should not inherit stale source warnings.
-        with WorkbookSnapshot(paths[int(body["plant"][-1]) - 1]) as session:
+        with WorkbookSnapshot(workbook_for_plant(paths, body["plant"])) as session:
             _, staged = stage_certificate_details(session, details, validate_cells=False)
         batch.update(total_weight=staged['total_weight'], display_weight=staged['display_weight'],
                      certificate_weight=staged.get('certificate_weight'))
@@ -1326,7 +1389,7 @@ def validate_certificate_weight_override(body, source_kind=None):
 
 def target_row(report, selected):
     return next((row for row in report.get("rows", [])
-                 if row.get('source_kind') != 'manual'
+                 if row.get('source_kind') != 'manual' and not row.get('historical_archive')
                  and row.get("plant") == selected[0]
                  and str(row.get("sn", "")) == selected[1]), None)
 
@@ -1365,7 +1428,7 @@ def open_selected_workbook_record(plant, case_id, source_sheet=None, source_row=
     if not row or not row.get("file"):
         raise ValueError("Refresh the workbooks and select the row again.")
     paths = configured_paths(allow_unavailable=True)
-    workbook = paths[int(plant[-1]) - 1]
+    workbook = workbook_for_plant(paths, plant)
     if not workbook.is_file():
         raise FileNotFoundError(f'Plant {plant[-1]} workbook could not be found. Check its path in Settings.')
     if Path(row["file"]).expanduser().resolve() != workbook:
@@ -1400,6 +1463,7 @@ def _linked_hdd_pending(plant, sn, source, records=None):
     key = str(sn).strip().casefold()
     if records is None:
         records = read_register(ROOT).get('records', [])
+    records = visible_hdd_links(plant, [source], records)
     records = [record for record in records
                if (link := record.get('details', {}).get('destruction_source'))
                and link.get('plant') == plant
@@ -1420,39 +1484,22 @@ def _linked_hdd_pending(plant, sn, source, records=None):
 
 def _linked_hdd_statuses(plant, sn, records=None, source=None):
     """Return statuses for linked Data Destruction certificates that still count."""
-    key = str(sn).strip().casefold()
     if records is None:
         records = read_register(ROOT).get('records', [])
-    linked = []
-    for record in records:
-        details = record.get('details', {})
-        link = details.get('destruction_source') or {}
-        if (details.get('certificate_type') == 'destruction'
-                and not record.get('detached_inward')
-                and not link.get('record_id')
-                and link.get('plant') == plant
-                and str(link.get('case_id', '')).strip().casefold() == key):
-            linked.append(record)
-    if not linked:
-        return ['alert'] if source and source.get('hdd_cod_no') else []
-
-    statuses = []
-    for row in manual_rows(ROOT, records=linked):
-        state = status_value(row['certificate_status'])
-        if state == 'na':
-            continue
-        if state == 'ready' and (row.get('system_alert') or row.get('outcome') == 'needs_review'
-                or any(not re.match(r'^Excel is open or in use\. Showing its saved contents'
-                                    r'|^Reference .+ (?:already appears in|is also used by) ',
-                                    str(warning).strip(), re.I) for warning in row.get('warnings', []))):
-            state = 'alert'
-        statuses.append(state)
-    return statuses
+    statuses = linked_hdd_statuses_by_inward(ROOT, visible_hdd_links(plant, [source] if source else [], records))
+    return statuses.get((plant, str(sn).strip().casefold()), ['alert'] if source and source.get('hdd_cod_no') else [])
 
 
-def _combined_inward_status(source, hdd_statuses):
-    """Choose the least advanced required certificate state for Excel's shared cell."""
-    return aggregate_inward_status(source.get('_recycling_status', source.get('issued')), hdd_statuses)
+def visible_hdd_links(plant, batches, records):
+    if sum(bool(path) for path in load_settings(ROOT)['workbook_paths']) == 1:
+        from hdd_workbook import records_linked_to_workbook
+        return records_linked_to_workbook(records, plant, batches)
+    return records
+
+
+def _checked_recycling_value(source):
+    return {'ready': 'Ready', 'alert': 'Alert', 'na': 'N/A'}.get(
+        checked_recycling_status(source), source.get('_recycling_status', source.get('issued', '')))
 
 
 def _sync_workbook_recycling_completion(plant, sn, *, lock_timeout=5):
@@ -1460,7 +1507,7 @@ def _sync_workbook_recycling_completion(plant, sn, *, lock_timeout=5):
     try:
         if plant not in {'plant1', 'plant2'} or not str(sn or '').strip():
             return False
-        path = configured_paths(allow_unavailable=True)[int(plant[-1]) - 1]
+        path = workbook_for_plant(configured_paths(allow_unavailable=True), plant)
         if not path.is_file():
             return False
         with run_lock(ROOT):
@@ -1469,8 +1516,8 @@ def _sync_workbook_recycling_completion(plant, sn, *, lock_timeout=5):
                 source = _selected_inward(session, sn)
                 records = read_register(ROOT).get('records', [])
                 hdd_statuses = _linked_hdd_statuses(plant, sn, records, source)
-                target = _combined_inward_status(source, hdd_statuses)
-                actual = source.get('_recycling_status', source.get('issued', ''))
+                actual = _checked_recycling_value(source)
+                target = aggregate_inward_status(actual, hdd_statuses)
                 saved = read_details(BytesIO(session.data))
                 details = lookup_details(saved, source['source_sheet'], source['case_id'])
                 if (status_value(source.get('excel_status', source.get('issued'))) == status_value(target)
@@ -1516,29 +1563,29 @@ def _reconcile_linked_completions(paths=None):
         records = read_register(ROOT).get('records', [])
     except (OSError, ValueError):
         return False
-    targets = set()
-    for record in records:
-        details = record.get('details', {})
-        link = details.get('destruction_source') or {}
-        if details.get('certificate_type') == 'destruction' and link.get('plant') in {'plant1', 'plant2'}:
-            targets.add((link['plant'], str(link.get('case_id', '')).strip().casefold()))
     # A user may delete an unissued request from Settings. The workbook marker
     # still records that Recycling was sent, so revisit those rows even though
     # the now-deleted HDD record can no longer lead us back to them.
     changed = False
     pending = False
     for index, path in enumerate(paths, 1):
+        if path is None:
+            continue
         plant = f'plant{index}'
         try:
-            for batch in read_batches(BytesIO(path.read_bytes())):
+            batches = read_batches(BytesIO(path.read_bytes()))
+            hdd_by_inward = linked_hdd_statuses_by_inward(ROOT, visible_hdd_links(plant, batches, records))
+            for batch in batches:
                 sn = str(batch.get('case_id', '')).strip()
                 key = (plant, sn.casefold())
-                if (key not in targets and not batch.get('recycling_completed')
+                if (key not in hdd_by_inward and not batch.get('recycling_completed')
                         and not batch.get('hdd_cod_no') and not batch.get('_aggregate_status')):
                     continue
-                statuses = _linked_hdd_statuses(plant, sn, records, batch)
-                target = _combined_inward_status(batch, statuses)
+                statuses = hdd_by_inward.get(key, ['alert'] if batch.get('hdd_cod_no') else [])
+                actual = _checked_recycling_value(batch)
+                target = aggregate_inward_status(actual, statuses)
                 if (batch.get('_aggregate_status') == target
+                        and status_value(batch.get('_recycling_status')) == status_value(actual)
                         and status_value(batch.get('excel_status', batch['issued'])) == status_value(target)):
                     continue
                 # A refresh can read a workbook Excel has open. Retry the
@@ -1567,7 +1614,7 @@ def complete_workbook_record(body):
         if not row or not row.get('file'):
             raise ValueError('Refresh the workbooks and select the row again.')
         paths = configured_paths(allow_unavailable=True)
-        path = paths[int(selected[0][-1]) - 1]
+        path = workbook_for_plant(paths, selected[0])
         if not path.is_file():
             raise FileNotFoundError(f'Plant {selected[0][-1]} workbook could not be found. Check its path in Settings.')
         if Path(row['file']).resolve() != path:
@@ -1778,7 +1825,7 @@ def create_certificate(body, *, checked=None):
     paths = configured_paths()
     if body.get('create_new'):
         # The HTTP request lock covers this read; run() rechecks its revision.
-        workbook = paths[int(plant[-1]) - 1]
+        workbook = workbook_for_plant(paths, plant)
         if any(str(batch['case_id']).strip().casefold() == selected[1].casefold()
                for batch in read_batches(workbook)):
             raise ValueError('This Serial Number is already used in this plant. '
@@ -1786,7 +1833,7 @@ def create_certificate(body, *, checked=None):
     details, scope = workbook_form(body, details, paths, saving=True)
     date_changed = False
     if scope == 'update_excel' and body.get('source_sn') is not None and 'inward_date' in details:
-        source = next((batch for batch in read_batches(paths[int(plant[-1]) - 1])
+        source = next((batch for batch in read_batches(workbook_for_plant(paths, plant))
                        if batch['case_id'] == selected[1]), None)
         date_changed = source is not None and source['inward_date'] != parse_date(details['inward_date'])
     snapshot = {}
@@ -1929,7 +1976,7 @@ def save_inward_changes(body):
     if details.get('certificate_type') == 'destruction':
         raise ValueError('Choose Data Destruction needed to add a separate HDD task.')
     paths = configured_paths(allow_unavailable=True)
-    path = paths[int(plant[-1]) - 1]
+    path = workbook_for_plant(paths, plant)
     with run_lock(ROOT):
         recover_issuances(ROOT)
         with WorkbookSession(path, BACKUP_DIR) as session:
@@ -1952,21 +1999,26 @@ def save_inward_changes(body):
                 details.pop('certificate_weight', None)
             no_certificate = current_status == 'na' or supplier_is_always_not_applicable(details.get('supplier'))
             updated, saved = stage_certificate_details(session, details, inward_status='N/A' if no_certificate else 'Ready')
-            ready = not no_certificate and inward_details_complete(saved)
-            if not no_certificate and not ready:
+            actual = 'N/A' if no_certificate else _checked_recycling_value(dict(saved, _recycling_status='Ready'))
+            hdd_statuses = _linked_hdd_statuses(plant, sn, source=source)
+            excel_status = aggregate_inward_status(actual, hdd_statuses)
+            if status_value(saved['excel_status']) != status_value(excel_status):
                 from workbook_store import _set_cell, _sheet_member
                 from zipfile import ZipFile
                 with ZipFile(BytesIO(updated)) as archive:
                     member = _sheet_member(archive, saved['source_sheet'])
                     xml = _set_cell(archive.read(member).decode('utf-8'),
-                        f"{saved['column_mapping']['issued']['column']}{saved['source_row']}", 'Alert', 'inlineStr')
+                        f"{saved['column_mapping']['issued']['column']}{saved['source_row']}", excel_status, 'inlineStr')
                     output = BytesIO()
                     with ZipFile(output, 'w') as target:
                         target.comment = archive.comment
                         for info in archive.infolist():
                             target.writestr(info, xml.encode('utf-8') if info.filename == member else archive.read(info.filename))
                 updated = output.getvalue()
-                saved = next(row for row in read_batches(BytesIO(updated)) if row['case_id'] == sn)
+            if hdd_statuses or source.get('_aggregate_status'):
+                updated = write_details(updated, saved['source_sheet'], sn,
+                                        {'_recycling_status': actual, '_aggregate_status': excel_status})
+            saved = next(row for row in read_batches(BytesIO(updated)) if row['case_id'] == sn)
             from identifier_rules import require_unique, workspace_batches
             require_unique(saved, plant, 'workbook', sn,
                 workspace_batches(ROOT, {str(path.resolve()): updated}), read_register(ROOT)['records'])
@@ -1983,9 +2035,9 @@ def save_inward_changes(body):
             saved = next(row for row in saved_batches if row['case_id'] == serial_changes.get(sn, sn))
             session.before_persist = lambda _: require_revision(ROOT, body.get('expected_revision'), overrides)
             session._persist(updated)
-    row_batch = dict(saved, source_id=plant, source_path=str(path), _effective_certificate_status=saved['issued'])
+    row_batch = dict(saved, source_id=plant, source_path=str(path), _effective_certificate_status=actual)
     report = Report(ROOT, date.today(), 'Edit inward', publish_latest=False)
-    outcome = 'not_applicable' if no_certificate else 'ready' if ready else 'needs_review'
+    outcome = 'not_applicable' if no_certificate else 'ready' if actual == 'Ready' else 'needs_review'
     report.add_saved_inward(row_batch, outcome,
                            'Changes saved to Excel. No PDF has been created.')
     state = cached_workspace_state(body.get('expected_revision'))
@@ -2044,7 +2096,7 @@ def update_inward_status(body):
                                       saved_message='Data Destruction status updated', fallback_state=state)
         return {'saved': True, 'status': target, 'state': state if state is not None else post_commit_state(workspace_state)}
     plant, sn = selected_key(body.get('plant'), body.get('sn'))
-    path = configured_paths(allow_unavailable=True)[int(plant[-1]) - 1]
+    path = workbook_for_plant(configured_paths(allow_unavailable=True), plant)
     with run_lock(ROOT):
         recover_issuances(ROOT)
         with WorkbookSession(path, BACKUP_DIR) as session:
@@ -2064,7 +2116,7 @@ def update_inward_status(body):
                     raise ValueError('This inward is no longer marked N/A. Refresh and try again.')
                 if supplier_is_always_not_applicable(source.get('supplier')):
                     raise ValueError('This company is always marked N/A. Correct the company name first if it was entered by mistake.')
-                target = 'Ready' if inward_details_complete(source) else 'Alert'
+                target = _checked_recycling_value(dict(source, _recycling_status='Ready'))
             hdd_statuses = _linked_hdd_statuses(plant, sn, source=source)
             excel_target = aggregate_inward_status(target, hdd_statuses)
             session.before_persist = lambda _: require_revision(ROOT, revision, overrides)
@@ -2139,7 +2191,7 @@ def link_external_certificate(body):
     if not issued_date or issued_date > date.today():
         raise ValueError('Enter the certificate’s issue date. It cannot be in the future.')
     paths = configured_paths()
-    workbook = paths[int(plant[-1]) - 1]
+    workbook = workbook_for_plant(paths, plant)
     with run_lock(ROOT):
         recover_issuances(ROOT)
         require_revision(ROOT, revision)
@@ -2214,7 +2266,7 @@ def save_inward_followup(body):
         raise ValueError('Choose Yes, update Excel before saving these details.')
     plant, sn = selected_key(body.get('plant'), body.get('sn'))
     values = clean_followup(body.get('details'))
-    path = configured_paths(allow_unavailable=True)[int(plant[-1]) - 1]
+    path = workbook_for_plant(configured_paths(allow_unavailable=True), plant)
     with run_lock(ROOT):
         recover_issuances(ROOT)
         with WorkbookSession(path, BACKUP_DIR) as session:
@@ -2229,10 +2281,11 @@ def save_inward_followup(body):
                 state = cached_workspace_state(body.get('expected_revision'))
                 if state is not None and not isinstance(body.get('data_destruction_needed'), bool):
                     return {'saved': True, 'created': 0, 'state': state}
-    status = status_value(saved.get('issued'))
+    status = checked_recycling_status(saved)
     report = Report(ROOT, date.today(), 'Inward details', publish_latest=False)
-    report.add_saved_inward(dict(saved, source_id=plant, source_path=str(path)),
-                           'already_issued' if status in {'generated', 'generated_manual', 'completed'} else 'ready',
+    report.add_saved_inward(dict(saved, source_id=plant, source_path=str(path), _effective_certificate_status=status),
+                           'already_issued' if status in {'generated', 'generated_manual', 'completed'}
+                           else 'needs_review' if status == 'alert' else 'ready',
                            'Inward details saved to Excel.')
     fresh = report.rows[0]
 
@@ -2245,6 +2298,8 @@ def save_inward_followup(body):
             row.update({key:fresh[key] for key in (*values, 'sheet', 'row', 'column_mapping',
                        'certificate_status', 'certificate_no', 'certificate_date', 'reminder_due', 'overdue',
                        'age_days', 'inward_date', 'inward_date_quality')})
+            if status == 'alert':
+                row.update({key:fresh[key] for key in ('outcome', 'detail', 'warnings')})
         return state
 
     state = cached_workspace_state(body.get('expected_revision'))
@@ -2269,7 +2324,7 @@ def resolve_issued_excel_changes(body):
     if action not in {'restore', 'keep'}:
         raise ValueError('Choose whether to restore the issued details or keep the Excel changes.')
     plant, sn = selected_key(body.get('plant'), body.get('sn'))
-    path = configured_paths(allow_unavailable=True)[int(plant[-1]) - 1]
+    path = workbook_for_plant(configured_paths(allow_unavailable=True), plant)
     if not path.is_file():
         raise FileNotFoundError(f'Plant {plant[-1]} workbook could not be found. Check its path in Settings.')
 
@@ -2512,6 +2567,13 @@ class Handler(BaseHTTPRequestHandler):
         global WORKSPACE_STATE_CACHE
         if isinstance(value, dict) and status < 400:
             value = dict(value)
+            state = value.get('state')
+            if isinstance(state, dict) and isinstance(state.get('rows'), list):
+                try:
+                    slots = workbook_slots(load_settings(ROOT)['workbook_paths'])
+                    value['state'] = workbook_display_scope(state, slots)
+                except (OSError, ValueError):
+                    pass
             # Reads can fail while Excel is open; do not misreport an already
             # committed certificate as a failure just to obtain a UI snapshot.
             if value.get('changed') is not False:
@@ -2527,6 +2589,9 @@ class Handler(BaseHTTPRequestHandler):
                         WORKSPACE_STATE_CACHE = (revision, copy.deepcopy(state))
                 except (OSError, ValueError):
                     value.setdefault('workspace_revision', None)
+            state = value.get('state')
+            if isinstance(state, dict) and isinstance(state.get('rows'), list):
+                value['state'] = dict(state, rows=project_linked_hdd_companies(state['rows']))
         payload = json.dumps(value, ensure_ascii=False, default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2603,9 +2668,11 @@ class Handler(BaseHTTPRequestHandler):
                 if path.endswith('/deletion-choices'):
                     from entry_deletion import deletion_choices
                     payload = deletion_choices(ROOT)
+                    if sum(bool(value) for value in load_settings(ROOT)['workbook_paths']) == 1:
+                        payload['rows'] = [row for row in payload['rows'] if row.get('source_kind') == 'workbook']
                 else:
                     from entry_restore import restore_choices
-                    payload = {'rows':restore_choices(ROOT)}
+                    payload = {'rows':restore_choices(ROOT, connected_workbook_only=True)}
                 self.send_json(dict(payload, changed=False))
             except (OSError, ValueError) as exc:
                 self.send_error_json(exc, 400)
@@ -2655,7 +2722,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/api/history':
             try:
-                self.send_json({'history': audit_records(ROOT)[-50:], 'changed': False})
+                history = workbook_history_scope(audit_records(ROOT), workbook_slots(load_settings(ROOT)['workbook_paths']))
+                self.send_json({'history': history[-50:], 'changed': False})
             except (OSError, ValueError) as exc:
                 self.send_error_json(exc)
             return
@@ -2664,18 +2732,30 @@ class Handler(BaseHTTPRequestHandler):
                 from certificate_analytics import build_analytics
                 query = parse_qs(urlsplit(self.path).query)
                 report = latest_result()
-                rows = [row for row in report.get('rows', []) if row.get('source_kind') != 'manual'] + manual_rows(ROOT)
                 from analytics_pdf import folder_events
-                history = audit_records(ROOT)
+                slots = workbook_slots(load_settings(ROOT)['workbook_paths'])
+                inventory = scan_inventory(ROOT)
+                history = workbook_history_scope(audit_records(ROOT), slots)
+                if sum(path is not None for path in slots) == 1:
+                    scoped = workbook_display_scope(report, slots)
+                    rows = current_pdf_rows(scoped['rows'], inventory=inventory, history=history)
+                    inventory = workbook_display_scope({'rows': rows, 'certificate_inventory': inventory},
+                                                       slots)['certificate_inventory']
+                else:
+                    rows = project_linked_hdd_companies(
+                        [row for row in report.get('rows', []) if row.get('source_kind') != 'manual'] + manual_rows(ROOT))
                 # Also read PDFs saved outside the app, including standalone HDDs.
                 # Keep this endpoint read-only; it must never allocate a number.
                 known = [row.get('certificate_no') for row in rows
                          if row.get('certificate_date') and row.get('certificate_status') in {'generated', 'generated_manual', 'completed'}]
                 known.extend(record.get('cod') for record in history if record.get('state') == 'complete')
-                saved = folder_events(ROOT, scan_inventory(ROOT), known)
+                saved = folder_events(ROOT, inventory, known)
                 result = build_analytics(rows, history, period=query.get('period', ['month'])[0],
                                          plant=query.get('plant', ['all'])[0], scan_complete=report.get('scan_complete', False),
                                          saved_pdfs=saved)
+                if sum(path is not None for path in slots) == 1:
+                    active_plant = 'plant1' if slots[0] is not None else 'plant2'
+                    result['plants'] = [plant for plant in result['plants'] if plant['key'] == active_plant]
                 self.send_json(dict(result, changed=False))
             except (OSError, ValueError) as exc:
                 self.send_error_json(exc)
@@ -2809,7 +2889,8 @@ class Handler(BaseHTTPRequestHandler):
                 if len(payload) != length:
                     raise ValueError('The upload was interrupted. Choose the file again.')
                 filename = unquote(self.headers.get('X-Certificate-Filename', ''))[:255]
-                self.send_json(stage_upload(ROOT, payload, content_type=content_type, filename=filename))
+                self.send_json(stage_upload(ROOT, payload, content_type=content_type, filename=filename,
+                                            file_only=self.headers.get('X-Certificate-File-Only') == '1'))
                 return
             if length < 0 or length > 1_000_000:
                 raise ValueError("The request is too large.")

@@ -74,9 +74,9 @@ class ExcelEditResilienceTests(unittest.TestCase):
             {'sn': '1001', 'status': 'Ready'}, {'sn': '1002', 'status': 'Generated'},
             {'sn': '1003', 'status': 'Completed'},
         ])
-        records = [{'status': 'draft', 'details': {'certificate_type': 'destruction',
-                    'destruction_source': {'plant': 'plant1', 'case_id': sn}}}
-                   for sn in ('1001', '1002', '1003')]
+        records = [{'status': 'draft', 'id': '1003', 'plant': 'plant1',
+                    'details': {'certificate_type': 'destruction',
+                                'destruction_source': {'plant': 'plant1', 'case_id': '1003'}}}]
         before = self.paths[0].read_bytes()
         with saved_workbook_open_for_reading(self.paths[0]), \
                 patch.object(web_app, 'read_register', return_value={'records': records}), \

@@ -149,21 +149,19 @@ class App:
 
     def selected_paths(self):
         paths = [variable.get().strip() for variable in self.workbooks]
-        if not all(paths):
-            raise ValueError("Choose the Plant 1 and Plant 2 Excel files first.")
-        resolved = [Path(value).expanduser().resolve() for value in paths]
-        if not all(path.is_file() for path in resolved):
+        if not any(paths):
+            raise ValueError("Choose a plant Excel workbook first.")
+        resolved = [Path(value).expanduser().resolve() if value else None for value in paths]
+        if any(path is not None and not path.is_file() for path in resolved):
             raise ValueError("A saved plant workbook cannot be found. Choose its current location in Settings.")
-        if resolved[0] == resolved[1] or resolved[0].samefile(resolved[1]):
+        if all(resolved) and (resolved[0] == resolved[1] or resolved[0].samefile(resolved[1])):
             raise ValueError("Choose two different Excel files, one for each plant.")
-        return [str(path) for path in resolved]
+        return [str(path) if path is not None else '' for path in resolved]
 
     def save_setup(self):
         try:
             paths = [item.strip() for item in (var.get() for var in self.workbooks)]
-            if any(paths) and not all(paths):
-                raise ValueError("Choose both plant files, or leave both blank until they are available.")
-            if all(paths):
+            if any(paths):
                 self.selected_paths()
             reminder_time = reminder_time_from_picker(self.hour.get(), self.minute.get(), self.period.get())
             self.settings["workbook_paths"] = paths

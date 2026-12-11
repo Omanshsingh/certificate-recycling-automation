@@ -35,7 +35,7 @@ class AutomaticReadyTests(AutomationTestBase):
         original = read_batches(self.plant1)[0]
         self.refresh_sheet()
         current = read_batches(self.plant1)[0]
-        self.assertEqual(current, dict(original, issued='Ready', _recycling_status='Ready'))
+        self.assertEqual(current, dict(original, issued='Ready', excel_status='Ready', _recycling_status='Ready'))
         self.assertEqual(self.statuses(), ['Ready'])
         after = self.plant1.read_bytes()
         self.refresh_sheet()
@@ -45,11 +45,12 @@ class AutomaticReadyTests(AutomationTestBase):
     def test_legacy_blank_is_cleared_and_optional_output_values_do_not_block_ready(self):
         make_workbook(self.plant1, [
             {'sn':'A', 'status':'Blank', 'supplier':''},
-            {'sn':'B', 'status':'Blank', 'reference':'', 'cod':'', 'cod_date':None},
+            {'sn':'B', 'status':'Blank', 'cod':'', 'cod_date':None},
             {'sn':'C', 'status':'   ', 'supplier':''},
+            {'sn':'D', 'status':'Ready', 'reference':''},
         ])
         self.refresh_sheet()
-        self.assertEqual(self.statuses(), ['Alert', 'Ready', 'Alert'])
+        self.assertEqual(self.statuses(), ['Alert', 'Ready', 'Alert', 'Alert'])
         book = load_workbook(self.plant1)
         try:
             column=book.active.cell(1,register_header(book.active)[1]['issued']+1).column_letter
@@ -93,7 +94,7 @@ class AutomaticReadyTests(AutomationTestBase):
         self.assertEqual(self.statuses(), ['N/A'])
         self.assertEqual(read_batches(self.plant1)[0]['issued'], 'N/A')
 
-    def test_form6_can_be_entered_at_creation_for_each_template(self):
+    def test_missing_form6_only_blocks_standard_recycling(self):
         make_workbook(self.plant1, [dict(sn=kind, status='', form6='') for kind in ('sita', 'siemens', 'standard')])
         book = load_workbook(self.plant1)
         book.active['N1'] = 'Certificate Type'
@@ -102,10 +103,9 @@ class AutomaticReadyTests(AutomationTestBase):
         book.save(self.plant1)
         book.close()
         self.refresh_sheet()
-        self.assertEqual(self.statuses(), ['Ready', 'Ready', 'Ready'])
+        self.assertEqual(self.statuses(), ['Ready', 'Ready', 'Alert'])
         book = load_workbook(self.plant1)
-        book.active['I2'] = 'SITA-F6'
-        book.active['I3'] = 'SIEMENS-F6'
+        book.active['I4'] = 'STANDARD-F6'
         book.save(self.plant1)
         book.close()
         self.refresh_sheet()

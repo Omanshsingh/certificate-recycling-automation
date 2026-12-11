@@ -194,7 +194,7 @@
       <div class="editor-workspace">
       <section class="editor-fields" id="editor-fields" aria-label="Edit certificate details">
       <div class="editor-fields-heading"><h3 class="editor-step" id="editor-mode-title">Check the certificate</h3><button type="button" class="button button-quiet" id="edit-pdf-details" aria-pressed="false">✎ Edit details</button><button type="button" id="change-details" hidden>Change details</button></div>
-      <div class="editor-upload-action" id="editor-upload-slot"><button type="button" class="button button-quiet" id="upload-editor-certificate" aria-haspopup="dialog" aria-controls="upload-certificate-modal" hidden>Upload certificate</button></div>
+      <div class="editor-upload-action" id="editor-upload-slot"><button type="button" class="button button-quiet" id="upload-editor-certificate" aria-haspopup="dialog" aria-controls="upload-certificate-modal" hidden>Upload external certificate</button></div>
       <section class="editor-checks" id="editor-checks" hidden><h4 class="issue-heading" id="preview-warnings-title" hidden></h4><ul class="preview-warnings" id="preview-warnings" aria-label="Things to check before creating" hidden></ul></section>
       <div id="editor-type-slot"><div class="certificate-selector" id="editor-certificate-selector">
         <label class="field"><span>Certificate type</span><select name="certificate_type"><option value="standard">Recycling</option><option value="destruction">Data Destruction</option><option value="siemens">Medical</option><option value="sita">International</option></select></label>
@@ -418,8 +418,7 @@
         <label class="field field-half" id="upload-type-field"><span>Certificate type</span><select name="certificate_type" required><option value="">Choose a type</option><option value="standard">Recycling</option><option value="destruction">Data Destruction (HDD)</option><option value="siemens">Medical</option><option value="sita">International</option></select></label>
         <p class="field field-half" id="upload-cod-field">An app tracking COD is assigned when saved. It is not added to the uploaded PDF.</p>
         <p class="field" id="upload-attached-auto-note" role="status" hidden></p>
-        <p class="field" id="upload-replacement-note" hidden></p>
-        <label class="field field-half"><span>Certificate issue date</span><input name="cod_date" data-date-input="true" required></label>
+        <label class="field field-half" id="upload-issue-date"><span>Certificate issue date</span><input name="cod_date" data-date-input="true" required></label>
         <fieldset class="upload-company-fields field" id="upload-company-fields" hidden disabled>
           <legend>Certificate details</legend>
           <div class="form-grid">

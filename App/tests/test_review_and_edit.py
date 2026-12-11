@@ -1,4 +1,5 @@
 """Review edits before first issuance and separate HDD requests, in disposable files."""
+from datetime import date
 import json
 from pathlib import Path
 import unittest
@@ -265,8 +266,8 @@ class ReviewAndEditTests(unittest.TestCase):
         source_file = self.root / 'operator.pdf'
         other_before = self.paths[1].read_bytes()
         for printed_cod, cod, inward in (
-                ('0421', '0421', {'plant':'plant1', 'sn':'1001'}),
-                ('9001', '0422', None), ('9001', '0423', None)):
+                ('0421', '0001', {'plant':'plant1', 'sn':'1001'}),
+                ('9001', '0002', None), ('9001', '0003', None)):
             original = external_pdf(source_file, cod=printed_cod).read_bytes()
             stage = stage_upload(self.root, original)
             self.assertEqual(stage['cod'], printed_cod)
@@ -328,7 +329,7 @@ class ReviewAndEditTests(unittest.TestCase):
         self.assertEqual(row['last_certificate_details']['reference'], original['reference'])
         uploaded_source = self.source()
         self.assertEqual((uploaded_source['cod_no'], uploaded_source['issued']),
-                         ('0421', 'Generated Externally'))
+                         ('0001', 'Generated Externally'))
         self.assertEqual(uploaded_source['supplier'], original['supplier'])
         self.assertEqual(uploaded_source['location'], original['location'])
 
@@ -396,7 +397,8 @@ class ReviewAndEditTests(unittest.TestCase):
             self.assertIsNone(loose_entry.get('managed_owner'))
             receipt = latest_issuance(self.root, 'workbook', 'plant1', '1001')
             self.assertEqual((self.root / receipt['previous_pdfs'][0]['archive']).read_bytes(), old_pdf)
-            self.assertEqual(receipt['after']['supplier'], 'Name used on the certificate')
+            self.assertEqual(receipt['after']['supplier'], original['supplier'])
+            self.assertEqual(receipt['certificate_date'], original['cod_date'].isoformat())
             row = self.source()
             self.assertEqual((row['cod_no'], row['issued'], row['supplier']),
                              (cod, 'Generated Externally', original['supplier']))
@@ -452,20 +454,23 @@ class ReviewAndEditTests(unittest.TestCase):
             record = next(record for record in read_register(self.root)['records'] if record['id'] == identifier)
             self.assertEqual(result['record_id'], identifier)
             self.assertEqual(record['details']['certificate_type'], kind)
-            self.assertEqual(record['details']['cod_no'], cod)
+            assigned = issued['certificate_no']
+            self.assertEqual(assigned, '0002' if inward else '0001')
+            self.assertEqual(record['details']['cod_no'], assigned)
+            self.assertEqual(record['details']['cod_date'], date.today().isoformat() if inward else '2026-10-14')
             self.assertEqual(current_record_pdf(self.root, record), old_path)
             self.assertEqual(old_path.read_bytes(), revised)
             self.assertFalse(result['previously_used'])
             if inward:
                 workbook = self.source()
-                self.assertEqual((workbook['cod_no'], workbook['hdd_cod_no']), ('', cod))
-                self.assertEqual(workbook['hdd_cod_date'], '2026-10-15')
+                self.assertEqual((workbook['cod_no'], workbook['hdd_cod_no']), ('', assigned))
+                self.assertEqual(workbook['hdd_cod_date'], date.today().isoformat())
                 relative = old_path.relative_to(self.root).as_posix()
                 entry = next(entry for entry in scan_inventory(self.root, force=True)['entries']
                              if entry['path'] == relative)
-                self.assertEqual(entry['current_cods'], ['0432'])
-                self.assertEqual(entry['certificate_cods'], ['0432'])
-                self.assertIn('0431', entry['cods'])
+                self.assertEqual(entry['current_cods'], [assigned])
+                self.assertEqual(entry['certificate_cods'], [assigned])
+                self.assertEqual(entry['cods'], [assigned])
                 self.assertEqual(entry['warnings'], [])
 
                 ledger_path = self.root / 'Data' / 'Certificate Inventory.json'
@@ -487,7 +492,7 @@ class ReviewAndEditTests(unittest.TestCase):
                 updated = next(item for item in read_register(self.root)['records'] if item['id'] == identifier)
                 self.assertEqual(updated['details']['supplier'], 'Client updated in review')
                 self.assertEqual(updated['details']['certificate_type'], 'destruction')
-                self.assertEqual(updated['details']['cod_no'], cod)
+                self.assertEqual(updated['details']['cod_no'], assigned)
                 self.assertEqual(updated['details']['destruction_source'], record['details']['destruction_source'])
                 self.assertEqual(current_record_pdf(self.root, updated).read_bytes(), revised)
                 self.assertEqual(self.paths[0].read_bytes(), before)
@@ -524,11 +529,11 @@ class ReviewAndEditTests(unittest.TestCase):
         saved = self.source()
         self.assertEqual((saved['cod_no'], saved['issued'], saved['certificate_type']),
                          (original['cod_no'], original['issued'], original['certificate_type']))
-        self.assertEqual(saved['hdd_cod_no'], '0423')
+        self.assertEqual(saved['hdd_cod_no'], '0002')
         self.assertEqual(current_record_pdf(self.root, read_register(self.root)['records'][0]).read_bytes(), payload)
         self.assertTrue(result['saved'])
 
-    def test_external_upload_rejects_wrong_cod_and_rolls_back_failed_excel_save(self):
+    def test_external_upload_ignores_submitted_cod_and_rolls_back_failed_excel_save(self):
         from external_certificate_upload import save_upload, stage_upload
         from tests.test_certificate_inventory import external_pdf
 
@@ -537,14 +542,13 @@ class ReviewAndEditTests(unittest.TestCase):
                 'expected_revision':workspace_revision(self.root),
                 'details':{'certificate_type':'standard', 'cod_no':'0425', 'cod_date':'2026-10-14'}}
         before = self.paths[0].read_bytes()
-        with self.assertRaisesRegex(ValueError, 'match a number printed'):
-            save_upload(self.root, web_app.BACKUP_DIR, body)
-        body['details']['cod_no'] = '0424'
         with patch.object(web_app.WorkbookSession, '_persist', side_effect=OSError('Excel is busy')):
             with self.assertRaisesRegex(OSError, 'Excel is busy'):
                 save_upload(self.root, web_app.BACKUP_DIR, body)
         self.assertEqual(self.paths[0].read_bytes(), before)
         self.assertFalse(list((self.root/'Certificates').rglob('*.pdf')))
+        result = save_upload(self.root, web_app.BACKUP_DIR, body)
+        self.assertEqual(result['certificate_no'], '0001')
 
     def test_invalid_upload_fields_allow_retrying_the_same_pdf(self):
         from external_certificate_upload import save_upload, stage_upload
@@ -577,11 +581,6 @@ class ReviewAndEditTests(unittest.TestCase):
         body = {'token':staged['token'], 'inward':{'plant':'plant1','sn':'1001'},
                 'expected_revision':workspace_revision(self.root), 'automatic_cod':True,
                 'details':{'certificate_type':'standard', 'cod_no':'0450', 'cod_date':'2026-10-14'}}
-        before = self.paths[0].read_bytes()
-        with self.assertRaisesRegex(ValueError, 'suggested COD is now 0451'):
-            save_upload(self.root, web_app.BACKUP_DIR, body)
-        self.assertEqual(self.paths[0].read_bytes(), before)
-        body['details']['cod_no'] = '0451'
         result = save_upload(self.root, web_app.BACKUP_DIR, body)
         self.assertEqual(self.source()['cod_no'], '0451')
         self.assertEqual((self.root/'Certificates'/result['relative_path']).read_bytes(), payload)
@@ -627,7 +626,7 @@ class ReviewAndEditTests(unittest.TestCase):
         self.assertEqual(refreshed_entry['warnings'], [])
         self.assertEqual(refreshed['warnings'], [])
 
-    def test_upload_without_readable_cod_uses_existing_inward_cod(self):
+    def test_upload_with_different_printed_cod_uses_existing_inward_cod(self):
         from external_certificate_upload import save_upload, stage_upload
         from openpyxl import load_workbook
         from tests.test_certificate_inventory import external_pdf
@@ -637,7 +636,7 @@ class ReviewAndEditTests(unittest.TestCase):
         book.active['M2'] = 'Generated Externally'
         book.save(self.paths[0])
         book.close()
-        payload = external_pdf(self.root/'operator.pdf').read_bytes()
+        payload = external_pdf(self.root/'operator.pdf', cod='9926').read_bytes()
         result = save_upload(self.root, web_app.BACKUP_DIR, {
             'token':stage_upload(self.root, payload)['token'], 'inward':{'plant':'plant1','sn':'1001'},
             'expected_revision':workspace_revision(self.root),

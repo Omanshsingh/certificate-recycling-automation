@@ -15,7 +15,7 @@ from openpyxl.utils.cell import get_column_letter, range_boundaries
 from openpyxl.utils.datetime import to_excel
 
 from register_protection import externally_protected
-from certificate_core import (batch_content, inward_details_complete, material_items, norm, number,
+from certificate_core import (batch_content, checked_recycling_status, material_items, norm, number,
                               parse_date, read_batches, select_register, text,
                               supplier_is_always_not_applicable)
 from workbook_store import (_attributes, _date_style, _element, _range_fragment,
@@ -262,7 +262,7 @@ def stage_new_client(session, raw, *, reserved_serials=(), recycling_needed=True
         else:
             sequence = max([int(batch['case_id']) for batch in original
                             if re.fullmatch(r'\d{1,12}', batch['case_id'])] or [0]) + 1
-            while str(sequence) in ids or sequence in reserved_serials:
+            while str(sequence) in ids or sequence in reserved_serials or sequence in original.archived_serials:
                 sequence += 1
             case_id = str(sequence)
         # Copy the register's real client separator and plain supplier style.
@@ -443,11 +443,11 @@ def stage_new_client(session, raw, *, reserved_serials=(), recycling_needed=True
             elif not recycling_needed or supplier_is_always_not_applicable(details['supplier']):
                 status = 'N/A'
             elif details['inward_date'] is None or not any(item['item'] for item in details['items']):
-                status = ''
+                status = 'Alert'
             else:
                 staged = write_details(_package(archive, changes), sheet.title, case_id, metadata)
                 added = next(batch for batch in read_batches(BytesIO(staged)) if batch['case_id'] == case_id)
-                status = 'Ready' if inward_details_complete(added) else ''
+                status = 'Ready' if checked_recycling_status(added) == 'ready' else 'Alert'
             xml = _set_cell(xml, f'{get_column_letter(cols["issued"] + 1)}{first}', status,
                             'inlineStr' if status else 'blank')
             changes[member] = xml.encode('utf-8')

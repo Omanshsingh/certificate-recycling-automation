@@ -207,7 +207,7 @@ async function submitUpload(h, form, facts) {
   const file = {};
   h.controls.get('#external-upload-file').files = [file];
   h.ui.app.uploadedFile = {token:'uploaded', file, ...facts};
-  vm.runInContext('updateUploadCod()', h.context);
+  vm.runInContext('updateUploadAvailability()', h.context);
   await vm.runInContext('saveUploadedCertificate', h.context)({currentTarget:form, preventDefault() {}});
   return h.requests.at(-1).payload;
 }
@@ -224,7 +224,7 @@ test('Review upload uses the open plant and SN even when another plant shares th
   assert.equal(h.controls.has('#upload-inward'), false);
   fields.cod_date.value = '04/11/26';
   const payload = await submitUpload(h, form, {cod:'0456', cod_source:'pdf'});
-  assert.deepEqual(payload, {token:'uploaded', details:{cod_date:'04/11/26', cod_no:'0456'},
+  assert.deepEqual(payload, {token:'uploaded', details:{},
     inward:{plant:'plant2', sn:'12', certificate_type:'sita'}, replacement:null,
     expected_revision:'reviewed-revision'});
 });
@@ -248,8 +248,8 @@ test('Review upload uses the HDD request and replaces only its existing PDF once
 
   open({slot:reviewUpload(h, {...request, certificate_status:'generated_manual', certificate_no:'0788',
     certificate_date:'2026-11-05', pdf_relative_path:'0788_Client_HDD.pdf'})});
-  assert.equal(fields.cod_date.value, '05/11/26');
-  assert.match(h.controls.get('#upload-replacement-note').textContent, /Keeps COD 0788/);
+  assert.equal(fields.cod_date.disabled, true);
+  assert.match(h.controls.get('#upload-attached-auto-note').textContent, /Keeps COD 0788/);
   const replaced = await submitUpload(h, form, {cod:'009', printed_cods:['009'], previously_used:true});
   assert.equal(h.controls.get('#upload-duplicate-alert').hidden, true);
   assert.equal(replaced.details.cod_no, undefined);

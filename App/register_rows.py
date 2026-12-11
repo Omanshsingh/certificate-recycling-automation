@@ -10,7 +10,7 @@ from openpyxl.formula.tokenizer import Tokenizer
 from openpyxl.utils.cell import range_boundaries, get_column_letter, coordinate_to_tuple
 
 from register_protection import externally_protected
-from certificate_core import norm, select_register
+from certificate_core import LEGACY_COD_ARCHIVES, norm, read_batches, select_register
 from workbook_store import (_attributes, _element, _inward_blocks, _register_occupied_cells,
                             _sheet_member, inward_client_columns)
 
@@ -82,7 +82,7 @@ def _material_totals(sheet, header, cols, records):
 
 def compact_register_gaps(data, *, source_rows=None, book=None):
     """Remove cleared rows and shorten verified material totals and their merges."""
-    from certificate_core import read_batches, batch_content
+    from certificate_core import batch_content
     from workbook_store import register_content_end, UnsupportedReorderError
     before = read_batches(BytesIO(data))
     if not before:
@@ -154,7 +154,7 @@ def delete_empty_register_rows(data, rows, *, material_total_cells=()):
 
 def ensure_material_capacity(data, sn, required):
     """Make room inside an existing inward, keeping the next client intact."""
-    from certificate_core import read_batches, text
+    from certificate_core import text
     from workbook_store import register_content_end
     batches = read_batches(BytesIO(data))
     matches = [b for b in batches if text(b['case_id']).casefold() == text(sn).casefold()]
@@ -282,7 +282,18 @@ def shift_register_rows(data, first, count, *, delete=False, expand_shared=True,
             if any(_element(xml, tag).search(xml) for tag in ('drawing', 'legacyDrawing', 'oleObjects', 'controls', 'rowBreaks')):
                 raise ValueError('This register has objects anchored to rows. Move its rows in Excel instead.')
             for other in book:
-                if other != sheet and any(cell.data_type == 'f' for row in other for cell in row):
+                if other == sheet:
+                    continue
+                formulas = [cell.value for row in other for cell in row if cell.data_type == 'f']
+                if not formulas:
+                    continue
+                # This MIS archive uses local SUMs over its own weight cells.
+                # Those formulas cannot depend on rows in the working register.
+                local_totals = (other.title in LEGACY_COD_ARCHIVES and read_batches(BytesIO(data)).legacy_mis
+                                and all(isinstance(value, str) and re.fullmatch(
+                                    r'=\+?SUM\(\$?[A-Z]{1,3}\$?[1-9]\d*(?::\$?[A-Z]{1,3}\$?[1-9]\d*)?\)',
+                                    value, re.I) for value in formulas))
+                if not local_totals:
                     raise ValueError('Another sheet has calculations. Move the register rows in Excel instead.')
 
             def patch_formula(match, *, rule=False, coordinate=None):

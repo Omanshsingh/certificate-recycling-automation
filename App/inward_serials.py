@@ -73,6 +73,7 @@ def assign_missing_serial_numbers(data, *, root=None, plant=None):
     if not candidates:
         return data, []
     reserved = reserved_workbook_serials(root, plant) if root is not None else set()
+    reserved.update(parsed.archived_serials)
 
     book = load_workbook(BytesIO(data), data_only=False)
     try:
@@ -190,6 +191,10 @@ def resequence_added_inward(data, added, original_data, *, root, plant, request_
 
     before = read_batches(BytesIO(data))
     target_rows = [row for row in before if row['source_sheet'] == added['source_sheet']]
+    if before.legacy_mis and not before.consolidated_mis:
+        # The source MIS uses the same SNs across its historical and current tabs.
+        # A gap can belong to an archived inward, so keep imported SNs stable.
+        return data, next(row for row in target_rows if row['case_id'] == added['case_id']), {}
     if target_rows != sorted(target_rows, key=lambda row:(row['inward_date'] is None, row['inward_date'])):
         try:
             data = sort_register_by_inward_date(data)
@@ -330,6 +335,8 @@ def resequence_date_ordered_inwards(data, original_data, *, root, plant):
     """Reconcile numeric SNs with the app's contiguous, date-ordered sequence."""
     from certificate_core import read_batches
     rows = read_batches(BytesIO(data))
+    if rows.legacy_mis and not rows.consolidated_mis:
+        return data, {}
     numeric = [row for row in rows if re.fullmatch(r'\d{1,12}', row['case_id'])]
     numbers = [int(row['case_id']) for row in numeric]
     if not numbers:

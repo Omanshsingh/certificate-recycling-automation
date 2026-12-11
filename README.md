@@ -109,6 +109,18 @@ Keep each plant's existing register layout. The app keeps **Comments**, **Transp
 2. Use **Settings** to choose the Plant 1 and Plant 2 workbooks. In Excel, mark approved rows **Ready**, use **N/A** to skip a certificate, and save and close Excel.
 
 To start a plant register from scratch, choose **Create template** for that plant in Settings. The app makes a blank `.xlsx` with the standard headings, readable client-block formatting, a Certificate Issued dropdown and colors. The total-weight formula is added when a client is entered through **New → Add to Excel**. Choose a new filename; an existing workbook is never overwritten. The new file becomes active only after you click **Save** in Settings. **Choose file** continues to connect an existing workbook without replacing its layout.
+
+### Updating an installed desktop
+
+Close the certificate app and Excel before copying an updated `App` folder over the installed one. Keep the desktop's `settings.local.json`, `Plant Workbooks`, `Certificates`, and `Data` folders. Keep a backup of any locally customized templates before replacing application files. Launch **Prepare Certificates.bat** and use **Refresh** to check the saved connection.
+
+If the client has a three-tab Plant 1 MIS with **Completed COD**, **COD never to be shared** and **Pending COD**, run this command from the installed project folder with the same Python used by the app. Use a new workbook filename.
+
+```powershell
+python .\App\prepare_legacy_cod.py ".\Plant Workbooks\Pending COD MIS - Plant 1.xlsx" ".\Plant Workbooks\Plant 1 COD Register - Consolidated.xlsx"
+```
+
+The new worksheet keeps completed rows as read-only history and reserves their CODs. It records never-to-be-shared rows as **N/A** and numbers the working rows by inward date. In Settings, choose the new workbook for Plant 1. A single connected workbook is supported. Disconnect Plant 2 only if it should be out of this desktop's working list. Review the **Alert** rows before issuing.
 3. Search for the company and choose **Review & edit**. Change the company details, received date, materials or certificate weight and check the PDF preview beside them. Choose Recycling, Medical or International. **Data Destruction needed** adds a separate pending HDD task when you save; it does not create another PDF or assign an HDD number. Before the first PDF exists, **Save to Excel** lets you save corrected inward details without creating a certificate. Excel changes require **Yes, update Excel**. When creating a PDF, **No, keep Excel details** uses the edits only on the certificate. COD is assigned when the PDF is created. **Create several** shows a searchable checklist of Ready clients, with nothing checked initially. Search by company, SN, reference or city. Selections stay checked across searches; the footer shows the total and any selected clients hidden by the search. **Select shown** changes only matching clients. Only checked clients receive PDFs, and warnings still need review. Creating the chosen PDFs keeps the other clients visible in the company list.
 
    **Details to finish** lists inwards with missing Comments, Transporter / vehicle details, Docket no. / vehicle no., or Weight slip / scale weight, including Completed and N/A inwards. N/A applies to the certificate. All four fields are visible in **New → Add to Excel** and **Review & edit**. These fields are optional for certificate creation. Saving only these four fields asks **Yes, update Excel** and keeps the PDF and certificate status unchanged.

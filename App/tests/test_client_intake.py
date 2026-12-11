@@ -51,7 +51,7 @@ class ClientIntakeTests(unittest.TestCase):
         from certificate_drafts import read_register
 
         for index, (scope, expected_status) in enumerate(
-                [('recycling', 'Ready'), ('destruction', 'N/A'), ('both', 'Ready')], start=1):
+                [('recycling', 'Ready'), ('destruction', 'Alert'), ('both', 'Alert')], start=1):
             body = dict(self.body(sn=str(1001 + index), supplier=f'Client {index}',
                                   form6=f'FORM-{index}', reference=f'REF-{index}',
                                   inward_date='2026-10-01', items=[{'item':'Laptop','weight':5}]),
@@ -62,6 +62,7 @@ class ClientIntakeTests(unittest.TestCase):
             sn = result['client']['sn']
             batch = next(row for row in read_batches(self.paths[0]) if row['case_id'] == sn)
             self.assertEqual(batch['issued'], expected_status)
+            self.assertEqual(batch['_recycling_status'], 'N/A' if scope == 'destruction' else 'Ready')
             self.assertEqual((batch['cod_no'], batch['hdd_cod_no']), ('', ''))
             records = [row for row in read_register(self.root)['records']
                        if row['details'].get('destruction_source') == {'plant':'plant1', 'case_id':sn}]
@@ -82,10 +83,16 @@ class ClientIntakeTests(unittest.TestCase):
         with patch('destruction_certificate._save_linked_request_locked', side_effect=OSError('Local register is busy')):
             with self.assertRaisesRegex(ValueError, 'client is in Excel.*again to finish'):
                 web_app.add_client(body)
-        before = self.paths[0].read_bytes()
+        before = [batch_content(row) for row in read_batches(self.paths[0])]
         result = web_app.add_client(body)
-        self.assertEqual(len(read_batches(self.paths[0])), 2)
-        self.assertEqual(self.paths[0].read_bytes(), before)
+        after = read_batches(self.paths[0])
+        self.assertEqual(len(after), 2)
+        self.assertEqual([batch_content(row) for row in after], before)
+        added = next(row for row in after if row['case_id'] == result['client']['sn'])
+        self.assertEqual((added['issued'], added['_recycling_status']), ('Alert', 'N/A'))
+        saved = self.paths[0].read_bytes()
+        self.assertEqual(web_app.add_client(body)['client'], result['client'])
+        self.assertEqual(self.paths[0].read_bytes(), saved)
         self.assertEqual(result['client']['status'], 'na')
         self.assertEqual(len(read_register(self.root)['records']), 1)
 
@@ -100,7 +107,7 @@ class ClientIntakeTests(unittest.TestCase):
         sn = result['client']['sn']
         self.assertEqual(len(read_batches(self.paths[0])), 2)
         inward = next(row for row in read_batches(self.paths[0]) if row['case_id'] == sn)
-        self.assertEqual((inward['certificate_type'], inward['issued'], inward['cod_no']), ('siemens', 'Ready', ''))
+        self.assertEqual((inward['certificate_type'], inward['issued'], inward['cod_no']), ('siemens', 'Alert', ''))
         hdd, = read_register(self.root)['records']
         self.assertEqual(hdd['details']['destruction_source'], {'plant':'plant1', 'case_id':sn})
         self.assertEqual((hdd['details']['certificate_type'], hdd['details']['cod_no']), ('destruction', ''))
@@ -113,14 +120,14 @@ class ClientIntakeTests(unittest.TestCase):
         added = next(row for row in read_batches(self.paths[0])
                      if row['case_id'] == result['client']['sn'])
         self.assertEqual(added['form6'], '')
-        self.assertEqual(added['issued'], 'Ready')
+        self.assertEqual(added['issued'], 'Alert')
         row = web_app.target_row(result['state'], ('plant1', added['case_id']))
         self.assertEqual(row['outcome'], 'needs_review')
         self.assertIn('Form 6 number is required to create the certificate.', row['warnings'])
 
     def test_backdated_client_can_use_chronological_sr_and_excel_edits_remain_discoverable(self):
         result = web_app.add_client(self.body(sn='1000', inward_date='2026-06-15',
-            form6='FORM-BACKDATED', items=[{'item':'Laptop','quantity':'1','weight':'4.5'}]))
+            form6='FORM-BACKDATED', reference='REF-BACKDATED', items=[{'item':'Laptop','quantity':'1','weight':'4.5'}]))
         self.assertEqual(result['client']['sn'], '1000')
         batch = next(row for row in read_batches(self.paths[0]) if row['case_id'] == '1000')
         self.assertEqual(batch['inward_date'], date(2026, 6, 15))
@@ -148,7 +155,7 @@ class ClientIntakeTests(unittest.TestCase):
         self.assertEqual(web_app.target_row(result['state'], ('plant1','1001'))['certificate_status'], 'generated')
         added = web_app.target_row(result['state'], ('plant1',result['client']['sn']))
         self.assertEqual(added['supplier'], 'New client')
-        self.assertEqual(added['certificate_status'], 'ready')
+        self.assertEqual(added['certificate_status'], 'alert')
         self.assertEqual(added['outcome'], 'needs_review')
         self.assertIn('Reference number is required to create the certificate.', added['warnings'])
 
@@ -159,7 +166,7 @@ class ClientIntakeTests(unittest.TestCase):
         self.assertEqual(self.paths[0].read_bytes(), before)
 
     def test_multiple_materials_ready_and_old_rows_and_package_parts_preserved(self):
-        details = {'inward_date':'2026-10-01', 'form6':'FORM-NEW', 'location':'Pune, Maharashtra',
+        details = {'inward_date':'2026-10-01', 'form6':'FORM-NEW', 'reference':'REF-NEW', 'location':'Pune, Maharashtra',
                    'items':[{'item':'Laptop','quantity':'2','per_piece_weight':'3.5'}, {'item':'Printer','weight':'8'}]}
         original = self.paths[0].read_bytes()
         original_batches = read_batches(BytesIO(original))
@@ -406,7 +413,7 @@ class ClientIntakeTests(unittest.TestCase):
                 original = read_batches(target)
                 with WorkbookSession(target, self.root/'layout-backups') as session:
                     updated, batch = stage_new_client(session, {'supplier':'Sandbox new client', 'inward_date':'2026-10-01',
-                        'form6':'SANDBOX-F6', 'items':[{'item':'Laptop','quantity':2,'per_piece_weight':3.5},{'item':'Printer','weight':8}]})
+                        'form6':'SANDBOX-F6', 'reference':'SANDBOX-REF', 'items':[{'item':'Laptop','quantity':2,'per_piece_weight':3.5},{'item':'Printer','weight':8}]})
                     session._persist(updated)
                 after = read_batches(target)
                 self.assertCountEqual([batch_content(row) for row in original],
@@ -502,12 +509,12 @@ class ClientIntakeTests(unittest.TestCase):
                          source_value_issues(source, certificate_type='sita'))
         self.assertNotIn('missing Form 6 number / manifest number', source['blocking_issues'])
 
-    def test_future_date_keeps_blank_status_and_text_is_not_an_excel_formula(self):
+    def test_future_date_sets_alert_and_text_is_not_an_excel_formula(self):
         web_app.add_client(self.body(supplier='=HYPERLINK("https://example.invalid")', inward_date='2099-01-01',
-                                    form6='FORM-NEW', items=[{'item':'Asset','weight':10}]))
+                                    form6='FORM-NEW', reference='REF-FUTURE', items=[{'item':'Asset','weight':10}]))
         book = load_workbook(self.paths[0]); self.assertEqual(book.active['C3'].data_type,'s')
         status_column = column_for(book.active, 'Certificate Issued')
-        self.assertIsNone(book.active.cell(3, status_column).value); book.close()
+        self.assertEqual(book.active.cell(3, status_column).value, 'Alert'); book.close()
 
     def test_locked_excel_and_backup_failure_keep_original_file(self):
         from workbook_store import exclusive_file

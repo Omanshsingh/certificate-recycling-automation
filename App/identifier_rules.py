@@ -65,7 +65,7 @@ def mark_conflicts(batches, manual_records=()):
 
 def workspace_batches(root, overrides=None):
     """Read both configured sources; callers already hold the workspace write lock."""
-    from certificate_core import read_batches
+    from certificate_core import cod_reservation_rows, read_batches
     from workflow_support import load_settings
     from io import BytesIO
     batches = []
@@ -77,12 +77,7 @@ def workspace_batches(root, overrides=None):
         source = BytesIO(overrides[str(path)]) if str(path) in overrides else path
         parsed = read_batches(source)
         batches.extend(dict(batch, source_id=f'plant{index}') for batch in parsed)
-        for issue in getattr(parsed, 'row_issues', ()):
-            if issue.get('reserved_cod_numbers'):
-                batches.append({'case_id': '', 'source_id': f'plant{index}',
-                                'source_sheet': issue.get('sheet'), 'source_row': issue.get('row'),
-                                'reserved_cod_numbers': list(issue['reserved_cod_numbers']),
-                                '_unassigned_excel_row': True})
+        batches.extend(cod_reservation_rows(parsed, f'plant{index}'))
     return batches
 
 
@@ -113,7 +108,8 @@ def require_restored_identifiers(root, entries, overrides, records):
         if active_pdfs is None:
             active_pdfs = {cod_identity(number) for pdf in scan_inventory(root, persist=False)['entries']
                            if pdf.get('present') for number in pdf.get('current_cods', pdf.get('cods', []))}
-        if cod in active_pdfs or any(cod in {cod_identity(other.get('cod_no')), cod_identity(other.get('hdd_cod_no'))}
-                                    for other in others):
+        if cod in active_pdfs or any(cod in {cod_identity(value) for value in (
+                other.get('cod_no'), other.get('hdd_cod_no'), *other.get('reserved_cod_numbers', ()))}
+                for other in others):
             raise ValueError(f'COD {details["cod_no"]} now belongs to another entry or PDF. '
                              'Use the recovery copy to restore this entry with a different COD.')

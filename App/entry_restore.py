@@ -66,15 +66,20 @@ def _availability(root, target, data, paths, digests):
     return '', changed
 
 
-def restore_choices(root, selected=None):
+def restore_choices(root, selected=None, *, connected_workbook_only=False):
     root = Path(root).resolve()
     workbooks = load_settings(root)['workbook_paths']
     paths = [Path(path).expanduser().resolve() if path else None for path in workbooks]
     digests = {}
     rows = []
+    connected = {path for path in paths if path is not None}
     now = datetime.now(timezone.utc)
     history = deletion_history(root, selected=selected)
     for deadline, target, entries, data in sorted(history, key=lambda item: item[0], reverse=True):
+        if connected_workbook_only and len(connected) == 1:
+            sources = [data.get('path')] if target['kind'] == 'inward' else [item.get('path') for item in data.get('sources', ())]
+            if not sources or any(not source or Path(source).resolve() not in connected for source in sources):
+                continue
         review = data.get('review', {})
         if target['kind'] == 'inward':
             snapshot = data.get('snapshot') or {}

@@ -10,7 +10,7 @@ revisionEndpoints.add('/api/entries/restore');
 revisionEndpoints.add('/api/clients/status'); revisionEndpoints.add('/api/certificates/link-external');
 revisionEndpoints.add('/api/certificates/save-upload');
 revisionEndpoints.add('/api/certificates/save-upload-details');
-function hasInward(row) { return row && !isManual(row) && ['plant1','plant2'].includes(row.plant) && String(row.sn || '').trim(); }
+function hasInward(row) { return row && !row.historical_archive && !isManual(row) && ['plant1','plant2'].includes(row.plant) && String(row.sn || '').trim(); }
 function missingFollowup(row) { return hasInward(row) ? Object.keys(followupFields).filter(key => !String(row[key] || '').trim()) : []; }
 const workingDraftKey = 'ecoreco.certificate.working-draft.v1';
 const showWorkingDraftRecovery = false;
@@ -602,6 +602,7 @@ function needsAttention(row) {
 }
 function stateLabel(row) {
   const state = stateOf(row);
+  if (row.historical_archive) return 'Archived Completed';
   if (row.recycling_completed_pending_hdd) return 'Recycling sent';
   if (state === 'blank') return '';
   if (state === 'ready' && hasWarnings(row)) return 'Needs attention';
@@ -1038,8 +1039,21 @@ async function api(path, payload, {background = false} = {}) {
   return data;
 }
 
+function connectedPlantIds() {
+  return (app.settings.workbook_paths || []).flatMap((path, index) => path ? ['plant' + (index + 1)] : []);
+}
+
 function updateSettingsDisplay() {
   const paths = app.settings.workbook_paths || [];
+  const connected = connectedPlantIds();
+  for (const id of ['plant-filter', 'saved-plant-filter', 'analytics-plant']) {
+    const select = $('#' + id);
+    if (!select) continue;
+    for (const option of select.options || []) {
+      option.hidden = connected.length === 1 && option.value !== 'all' && option.value !== connected[0];
+    }
+    if (connected.length === 1 && !['all', connected[0]].includes(select.value)) select.value = 'all';
+  }
   $('#settings-form [name="plant1_path"]').value = paths[0] || '';
   $('#settings-form [name="plant2_path"]').value = paths[1] || '';
   $('#settings-form [name="reminders_enabled"]').checked = Boolean(app.settings.reminders_enabled);
@@ -1084,7 +1098,6 @@ function setState(state, {preserveSettings = true} = {}) {
   const systemRow = row => row.source_kind === 'system' || (!row.sn && !row.case_id && !row.record_id && !isManual(row));
   app.state.workbook_issues = [...(app.state.workbook_issues || []), ...app.state.rows.filter(systemRow)];
   app.state.rows = app.state.rows.filter(row => !systemRow(row));
-  app.page = 1;
   app.expanded = null;
   updateSettingsDisplay();
   if (pending) {
@@ -1144,6 +1157,12 @@ function savedFileLabel(entry) {
 function savedCertificateDetails(row) {
   return row.uploaded_pdf_sha256 && row.last_certificate_details && !recordIdentityIssue(row)
     ? row.last_certificate_details : row;
+}
+
+function currentCompanyName(row) {
+  return String(row.linked_excel_supplier
+    ?? (isManual(row) ? row.raw_details?.supplier : undefined)
+    ?? row.supplier ?? '');
 }
 
 function savedFileRecord(entry) {
@@ -1403,45 +1422,21 @@ function reviewUploadSlot(editor = app.editor) {
     }
     if (replacing) return {row, replacing, target:{record_id:row.record_id, certificate_type}};
     if (certificate_type !== 'destruction' || !link || row.destruction_requested === false
-        || row.certificate_no || row.has_issued_certificate) return null;
+        || (row.has_issued_certificate && !row.pdf_missing)) return null;
     const target = link.record_id ? {record_id:link.record_id, certificate_type}
       : link.plant ? {plant:link.plant, sn:String(link.case_id), certificate_type} : null;
     return target ? {row, replacing:false, target} : null;
   }
-  if (!hasInward(row) || (!replacing && (row.external_pdf || row.pdf_missing || row.pdf_relative_path
-      || !['blank', 'alert', 'ready', 'generated_manual'].includes(stateOf(row))))) return null;
+  if (!hasInward(row) || (!replacing && (!['blank', 'alert', 'ready', 'generated_manual'].includes(stateOf(row))
+      || (!row.pdf_missing && (row.external_pdf || row.pdf_relative_path))))) return null;
   return {row, replacing, target:{plant:row.plant, sn:String(row.sn), certificate_type}};
 }
 
-function updateUploadCod() {
+function updateUploadAvailability() {
   const upload = app.uploadedFile;
   const slot = app.uploadContext?.slot;
   $('#save-uploaded-certificate').disabled = !upload;
   $('#upload-duplicate-alert').hidden = Boolean(slot?.replacing) || !upload?.previously_used;
-  if (!slot) return;
-  const note = $('#upload-attached-auto-note');
-  if (slot.replacing) {
-    const printed = upload?.printed_cods || [];
-    note.hidden = !printed.length;
-    note.textContent = printed.length ? 'COD on the uploaded PDF · ' + printed.join(', ') : '';
-    return;
-  }
-  const {value, source} = attachedUploadCod(slot, upload);
-  const sourceLabel = {filename:'from the filename', pdf:'from the PDF', inward:'from this certificate'};
-  note.textContent = value ? 'Using COD ' + value + ' ' + sourceLabel[source] + '.'
-    : upload?.ambiguous_cod ? 'The PDF has multiple possible CODs. Choose a file with one clear certificate number.'
-      : 'The certificate number is read from the file.';
-}
-
-function attachedUploadCod(slot, upload) {
-  const existing = slot.row.certificate_no || '';
-  // An upload attached to an existing inward belongs to that inward. Its COD
-  // is authoritative; PDF text is only a fallback when the inward has none.
-  if (existing) return {value:existing, source:'inward'};
-  if (upload?.cod) {
-    return {value:upload.cod, source:upload.cod_source || 'pdf'};
-  }
-  return {value:'', source:''};
 }
 
 function openUploadCertificate({entry = null, slot = null, editorDetails = null} = {}) {
@@ -1450,7 +1445,9 @@ function openUploadCertificate({entry = null, slot = null, editorDetails = null}
   const form = $('#upload-certificate-form');
   form.reset();
   app.uploadedFile = null;
-  app.uploadContext = {entry, slot, editorDetails, revision:slot ? app.editor.workspaceRevision : undefined};
+  const start = slot ? $('#details-form').elements?.namedItem('starting_cod') : null;
+  app.uploadContext = {entry, slot, editorDetails, revision:slot ? app.editor.workspaceRevision : undefined,
+    startingCod:start && !start.disabled ? start.value.trim() || undefined : undefined};
   const fileInput = $('#external-upload-file');
   fileInput.disabled = Boolean(entry);
   $('#upload-file-field').hidden = Boolean(entry);
@@ -1462,7 +1459,7 @@ function openUploadCertificate({entry = null, slot = null, editorDetails = null}
   const local = !slot;
   const replacing = Boolean(slot?.replacing);
   $('#upload-certificate-title').textContent = replacing ? 'Replace certificate file'
-    : local ? 'Upload app-only certificate' : 'Upload certificate';
+    : local ? 'Upload app-only certificate' : 'Upload external certificate';
   const target = slot?.target;
   const source = slot?.row;
   const plant = target?.plant || (source?.destruction_source || source?.raw_details?.destruction_source)?.plant;
@@ -1470,7 +1467,7 @@ function openUploadCertificate({entry = null, slot = null, editorDetails = null}
   $('#upload-destination').textContent = editorDetails
     ? [editorDetails.supplier, templateNames[editorDetails.certificate_type], 'App only'].join(' · ')
     : local ? 'Saves to the app only.'
-    : [source.supplier, templateNames[target.certificate_type], plant && labelPlant(plant), plant && sn && 'SN ' + sn]
+    : [currentCompanyName(source), templateNames[target.certificate_type], plant && labelPlant(plant), plant && sn && 'SN ' + sn]
       .filter(Boolean).join(' · ');
   const enterDetailsHere = local && !editorDetails;
   $('#upload-type-field').hidden = !enterDetailsHere;
@@ -1480,15 +1477,17 @@ function openUploadCertificate({entry = null, slot = null, editorDetails = null}
   const company = $('#upload-company-fields');
   company.hidden = company.disabled = !enterDetailsHere;
   $('#upload-cod-field').hidden = !local;
-  $('#upload-attached-auto-note').hidden = local || replacing;
-  $('#upload-replacement-note').hidden = !replacing;
-  if (replacing) {
-    $('#upload-replacement-note').textContent = 'Keeps COD ' + source.certificate_no + ' and archives the previous PDF.';
-  }
-  if (source?.certificate_date) form.elements.namedItem('cod_date').value = dateLabel(source.certificate_date);
+  const note = $('#upload-attached-auto-note');
+  note.hidden = local;
+  note.textContent = replacing
+    ? `Keeps COD ${source.certificate_no} and the current filename. The previous PDF is archived.`
+    : source?.certificate_no ? `Uses this record’s COD ${source.certificate_no} and details.`
+      : 'The app assigns a COD and names the file using this record’s details.';
+  $('#upload-issue-date').hidden = !local;
+  form.elements.namedItem('cod_date').disabled = !local;
   $('#upload-certificate-cancel').textContent = editorDetails ? 'Back to details' : 'Cancel';
   $('#save-uploaded-certificate').textContent = replacing ? 'Replace PDF' : 'Save certificate';
-  updateUploadCod();
+  updateUploadAvailability();
   if (entry) $('#saved-file-modal').close();
   dialog.showModal();
   if (entry) inspectSavedCertificate(entry);
@@ -1522,11 +1521,12 @@ function newUploadDetails(form) {
   return details;
 }
 
-async function readCertificateUpload(file) {
+async function readCertificateUpload(file, {fileOnly = false} = {}) {
   const contentType = /\.png$/i.test(file.name) ? 'image/png'
     : /\.jpe?g$/i.test(file.name) ? 'image/jpeg' : 'application/pdf';
-  const response = await fetch('/api/certificates/upload-file', {method:'POST',
-    headers:{'Content-Type':contentType, 'X-Certificate-Filename':encodeURIComponent(file.name)}, body:file});
+  const headers = {'Content-Type':contentType, 'X-Certificate-Filename':encodeURIComponent(file.name)};
+  if (fileOnly) headers['X-Certificate-File-Only'] = '1';
+  const response = await fetch('/api/certificates/upload-file', {method:'POST', headers, body:file});
   const upload = await response.json();
   if (!response.ok || !upload.token) throw new Error(upload.error || 'The certificate file could not be uploaded.');
   return upload;
@@ -1577,14 +1577,14 @@ async function inspectUploadedCertificate() {
   const error = $('#upload-certificate-error');
   error.hidden = true;
   $('#upload-duplicate-alert').hidden = true;
-  updateUploadCod();
+  updateUploadAvailability();
   if (!file) return;
   try {
-    const upload = await readCertificateUpload(file);
+    const upload = await readCertificateUpload(file, {fileOnly:Boolean(app.uploadContext?.slot)});
     if ($('#external-upload-file').files[0] !== file || !$('#upload-certificate-modal').open) return;
     app.uploadedFile = {file, ...upload};
     fillUploadReference();
-    updateUploadCod();
+    updateUploadAvailability();
   } catch (exception) {
     if ($('#external-upload-file').files[0] === file) {
       error.textContent = exception.message;
@@ -1602,7 +1602,7 @@ async function inspectSavedCertificate(entry) {
     if (!$('#upload-certificate-modal').open || !input.disabled || app.uploadContext?.entry !== entry) return;
     app.uploadedFile = result;
     fillUploadReference();
-    updateUploadCod();
+    updateUploadAvailability();
   } catch (exception) {
     if (!$('#upload-certificate-modal').open || !input.disabled || app.uploadContext?.entry !== entry) return;
     const error = $('#upload-certificate-error');
@@ -1618,20 +1618,11 @@ async function saveUploadedCertificate(event) {
   const upload = app.uploadedFile;
   const input = $('#external-upload-file');
   if (!upload || (!input.disabled && upload.file !== input.files[0])) return;
-  const {slot, entry, editorDetails, revision} = app.uploadContext;
-  const details = editorDetails
+  const {slot, entry, editorDetails, revision, startingCod} = app.uploadContext;
+  const details = slot ? {} : editorDetails
     ? {...editorDetails, cod_date:form.elements.namedItem('cod_date').value.trim()}
     : Object.fromEntries([...new FormData(form)].map(([key, value]) => [key, String(value).trim()]));
   const replace = Boolean(slot?.replacing);
-  if (slot && !replace) {
-    details.cod_no = attachedUploadCod(slot, upload).value;
-    if (!details.cod_no) {
-      const error = $('#upload-certificate-error');
-      error.textContent = 'Choose a file with one clear certificate number, or include the COD in the filename, for example COD_0210.pdf.';
-      error.hidden = false;
-      return;
-    }
-  }
   const error = $('#upload-certificate-error');
   error.hidden = true;
   app.uploadingCertificate = true;
@@ -1642,6 +1633,7 @@ async function saveUploadedCertificate(event) {
       token:upload.token, details,
       inward:slot && !replace ? slot.target : null,
       replacement:replace ? slot.target : null,
+      starting_cod:startingCod,
       expected_revision:revision,
     });
     $('#upload-certificate-modal').close();
@@ -2101,8 +2093,12 @@ async function startBulkCompletion() {
 function compareRows(a, b) {
   // ISO dates sort chronologically; unknown dates follow dated inwards.
   const received = row => normalizeDate(savedCertificateDetails(row).inward_date);
-  const company = row => String(savedCertificateDetails(row).supplier || '');
+  const company = currentCompanyName;
   const order = $('#company-sort')?.value;
+  if (!order || order === 'received-oldest') {
+    const archiveOrder = Number(Boolean(a.historical_archive)) - Number(Boolean(b.historical_archive));
+    if (archiveOrder) return archiveOrder;
+  }
   if (order === 'company') return company(a).localeCompare(company(b), undefined, {numeric:true}) || String(a.plant).localeCompare(String(b.plant));
   if (order === 'serial' || order === 'serial-lowest' || order === 'serial-highest') {
     const first = companySerial(a), second = companySerial(b);
@@ -2201,7 +2197,7 @@ function matches(row, ignoreStatus = false, filters = readRecordFilters()) {
   }
   if (search) {
     const details = savedCertificateDetails(row);
-    const searchable = [details.supplier, details.form6, details.reference, details.location, row.supplier, companySerial(row), row.form6, row.reference, row.certificate_no, row.plant, row.location, templateLabel(row), isManual(row) ? 'local register' : 'plant workbook']
+    const searchable = [currentCompanyName(row), details.form6, details.reference, details.location, companySerial(row), row.form6, row.reference, row.certificate_no, row.plant, row.location, templateLabel(row), isManual(row) ? 'local register' : 'plant workbook']
       .map(value => String(value || '').toLowerCase()).join(' ');
     if (!searchable.includes(search.toLowerCase())) return false;
   }
@@ -2220,7 +2216,7 @@ function makeClientCell(row, index) {
   const td = element('td');
   const wrap = element('div', 'client-cell');
   const copy = element('span', 'client-copy');
-  copy.append(element('strong', '', certificate.supplier || 'Company name missing'));
+  copy.append(element('strong', '', currentCompanyName(row) || 'Company name missing'));
   const meta = element('span', 'saved-file-meta');
   meta.append(element('span', 'saved-file-type', templateNames[templateId(row)] || templateLabel(row)));
   const details = [row.certificate_no || '', certificate.location || ''].filter(Boolean);
@@ -2376,6 +2372,11 @@ function deletionAction(row, index, action) {
 function makeActions(row, index) {
   const td = element('td', 'queue-actions');
   const wrap = element('div', 'row-actions');
+  if (row.historical_archive) {
+    wrap.append(actionButton('Open workbook', 'open-workbook', index));
+    td.append(wrap);
+    return td;
+  }
   if ($('#status-filter').value === 'details_to_finish' && hasInward(row) && !recordIdentityIssue(row) && certificateWasGenerated(row)) {
     wrap.append(actionButton('Review & edit', 'edit-details', index, true));
     td.append(wrap); return td;
@@ -2592,13 +2593,13 @@ function renderWorkbookIssues() {
       ? 'Your last checked company list is still available. Close both plant workbooks, then select Refresh to check them again.'
       : 'Your last checked company list is shown while the app checks Excel. Certificate creation will be available when the check finishes.')
     : app.state.scan_complete === false
-      ? 'Companies we could read are shown below. Certificate creation is paused until both plant files can be checked.'
+      ? 'Companies we could read are shown below. Certificate creation is paused until the connected workbooks can be checked.'
     : 'Other companies remain available. Correct these Excel rows, then refresh.';
   const messages = (app.state.workbook_issues || []).map(row => row.detail || '').filter(Boolean);
   if (app.state.setup_warning) messages.push(app.state.setup_warning);
   if (app.workbookSyncError) messages.push(app.workbookSyncError);
   if (startupSnapshot && !messages.length) messages.push('Checking the latest Excel rows. Your saved list is available in the meantime.');
-  else if (app.state.scan_complete === false && !app.state.workbooks_disconnected && !messages.length) messages.push('Both Excel files could not be checked. Choose the correct plant files in Settings, then refresh.');
+  else if (app.state.scan_complete === false && !app.state.workbooks_disconnected && !messages.length) messages.push('Check the connected workbook paths in Settings, then refresh.');
   const unique = [...new Set(messages)];
   $('#workbook-issues').hidden = unique.length === 0;
   renderWarningList($('#workbook-issue-list'), unique, true);
@@ -3354,8 +3355,14 @@ function updateSourceControls() {
   $('#edit-scope-field').hidden = true;
   if (!manual && !existingWorkbook) form.elements.namedItem('edit_scope').value = 'update_excel';
   form.elements.namedItem('case_id').readOnly = Boolean(existingWorkbook);
-  form.elements.namedItem('plant').required = !manual;
-  form.elements.namedItem('plant').disabled = manual || Boolean(existingWorkbook);
+  const plantSelect = form.elements.namedItem('plant');
+  const connectedPlants = connectedPlantIds();
+  for (const option of plantSelect.options || []) {
+    if (['plant1', 'plant2'].includes(option.value)) option.disabled = connectedPlants.length === 1 && !connectedPlants.includes(option.value);
+  }
+  if (!manual && !existingWorkbook && connectedPlants.length === 1) plantSelect.value = connectedPlants[0];
+  plantSelect.required = !manual;
+  plantSelect.disabled = manual || Boolean(existingWorkbook) || connectedPlants.length === 1;
   form.elements.namedItem('plant').title = existingIssuedManual
     ? 'Plant is fixed for an issued certificate.' : '';
   if (existingIssuedManual && (manualRecord?.plant || app.editor.sourcePlant)) {
@@ -3779,7 +3786,7 @@ function setEditorMode(editing = false) {
   const uploadButton = $('#upload-editor-certificate');
   uploadButton.hidden = !newEntryUsesAppOnly(form) && !uploadSlot;
   uploadButton.textContent = app.editor?.newEntry ? 'Upload app-only certificate'
-    : uploadSlot?.replacing ? 'Replace PDF' : 'Add PDF';
+    : uploadSlot?.replacing ? 'Replace PDF' : 'Upload external certificate';
   $('#preview-details').hidden = noCertificate || Boolean(app.editor?.uploadRow);
   $('#certificate-annexure').hidden = Boolean(app.editor?.uploadRow);
   if (noCertificate) {
@@ -4077,7 +4084,7 @@ async function openDetails(row = null, skipRecovery = false, startEditing = fals
   form.elements.namedItem('source_kind').value = row ? (isManual(row) ? 'manual' : 'workbook') : 'workbook';
   form.elements.namedItem('edit_scope').value = row && !isManual(row) ? 'certificate_only' : 'update_excel';
   invalidatePreview();
-  $('#details-title').textContent = row ? `Review & edit: ${row.supplier || `Client ${row.sn}`}` : 'New client or certificate';
+  $('#details-title').textContent = row ? `Review & edit: ${currentCompanyName(row) || `Client ${row.sn}`}` : 'New client or certificate';
   $('#save-details').innerHTML = row ? 'Save changes and create PDF <span>→</span>' : 'Save and create PDF <span>→</span>';
   const items = rowItems;
   const hint = $('#edit-items-hint');
@@ -4087,7 +4094,7 @@ async function openDetails(row = null, skipRecovery = false, startEditing = fals
   } else hint.hidden = true;
   if (row) {
     const values = {
-      plant: row.plant, case_id: isManual(row) ? row.case_id || '' : row.sn ?? row.case_id, supplier: row.supplier, location: row.location,
+      plant: row.plant, case_id: isManual(row) ? row.case_id || '' : row.sn ?? row.case_id, location: row.location,
       inward_date: row.inward_date, item: items[0]?.item ?? row.item ?? '', quantity: items[0]?.quantity ?? row.quantity,
       per_piece_weight: items[0]?.per_piece_weight ?? row.per_piece_weight, weight: items[0]?.weight ?? row.weight,
       certificate_weight: uploadRow ? row.certificate_weight : issuedDetails?.certificate_weight ?? row.certificate_weight, form6: row.form6, reference: row.reference,
@@ -4096,6 +4103,7 @@ async function openDetails(row = null, skipRecovery = false, startEditing = fals
       ...Object.fromEntries(Object.keys(followupFields).map(key => [key, sourceRow?.[key] || ''])),
     };
     if (isManual(row)) Object.assign(values, row.raw_details || {});
+    values.supplier = currentCompanyName(row);
     for (const [name, value] of Object.entries(values)) {
       const input = form.elements.namedItem(name);
       if (input) {

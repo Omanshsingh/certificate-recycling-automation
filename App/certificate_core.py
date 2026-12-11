@@ -161,6 +161,7 @@ ALIASES = {
     "transporter_details": {"transportervehicledetails", "transporterdetails"},
     "docket_vehicle_no": {"docketnovehicleno", "docketnumbervehiclenumber"},
     "weight_slip_scale": {"weightslipweightscale", "weightslipscaleweight"},
+    "legacy_cod_source": {"legacycodsource"},
 }
 
 
@@ -204,14 +205,23 @@ def register_header(sheet):
     return row_number, columns([cell.value for cell in sheet[row_number]])
 
 
+LEGACY_COD_ARCHIVES = {'Completed COD', 'COD never to be shared'}
+
+
 def select_register(workbook):
-    """Use an unambiguous register; an identical hidden copy is harmless."""
+    """Use a single current register, including the prepared legacy MIS layout."""
     candidates = []
     for sheet in workbook.worksheets:
         header = register_header(sheet)
         if header:
             candidates.append((sheet, *header))
     visible = [entry for entry in candidates if entry[0].sheet_state == 'visible']
+    if {entry[0].title for entry in candidates} == LEGACY_COD_ARCHIVES | {'Pending COD'}:
+        for entry in visible:
+            if (entry[0].title == 'Pending COD' and 'issued' in entry[2]
+                    and all('cod_no' in cols for sheet, _, cols in candidates
+                            if sheet.title in LEGACY_COD_ARCHIVES)):
+                return entry
     if len(visible) == 1:
         selected = visible[0]
         if len(candidates) == 1:
@@ -279,9 +289,26 @@ def _snapshot_batches(data):
 class ParsedBatches(list):
     """Client rows plus non-client Excel row issues that must remain visible."""
 
-    def __init__(self, batches=(), row_issues=()):
+    def __init__(self, batches=(), row_issues=(), *, legacy_mis=False,
+                 consolidated_mis=False, archived_cods=(), archived_serials=(), archived_records=()):
         super().__init__(batches)
         self.row_issues = list(row_issues)
+        self.legacy_mis = legacy_mis
+        self.consolidated_mis = consolidated_mis
+        self.archived_cods = list(archived_cods)
+        self.archived_serials = set(archived_serials)
+        self.archived_records = list(archived_records)
+
+
+def cod_reservation_rows(parsed, plant):
+    """Expose historical and unassigned CODs to number and ownership checks."""
+    for rows, flag in ((parsed.archived_cods, '_archived_excel_row'),
+                       (parsed.row_issues, '_unassigned_excel_row')):
+        for row in rows:
+            if row.get('reserved_cod_numbers'):
+                yield {'case_id': '', 'source_id': plant, 'source_sheet': row['sheet'],
+                       'source_row': row['row'], 'reserved_cod_numbers': row['reserved_cod_numbers'],
+                       flag: True}
 
 
 def _read_batches(path):
@@ -298,6 +325,29 @@ def _read_batches(path):
     try:
         sheet, header_row, header_columns = select_register(workbook)
         sheet_name = sheet.title
+        archive_headers = {
+            archive.title: header
+            for archive in workbook.worksheets
+            if sheet_name == 'Pending COD' and archive.title in LEGACY_COD_ARCHIVES
+            and (header := register_header(archive)) and 'cod_no' in header[1]
+        }
+        consolidated_mis = 'legacy_cod_source' in header_columns
+        legacy_mis = archive_headers.keys() == LEGACY_COD_ARCHIVES or consolidated_mis
+        archived_cods = []
+        archived_serials = set()
+        if legacy_mis:
+            for title, (archive_header, archive_cols) in archive_headers.items():
+                archive = workbook[title]
+                archived_serials.update(int(serial) for (cell,) in archive.iter_rows(
+                    min_row=archive_header + 1, min_col=archive_cols['sn'] + 1,
+                    max_col=archive_cols['sn'] + 1) if re.fullmatch(r'[0-9]{1,12}', serial := text(cell.value)))
+                for (cell,) in archive.iter_rows(min_row=archive_header + 1,
+                                                 min_col=archive_cols['cod_no'] + 1,
+                                                 max_col=archive_cols['cod_no'] + 1):
+                    value = text(cell.value)
+                    if value and cell.data_type != 'f':
+                        archived_cods.append({'sheet': archive.title, 'row': cell.row,
+                                              'reserved_cod_numbers': [value]})
         rows = list(sheet.iter_rows(min_row=header_row, values_only=True))
         epoch = workbook.epoch
         mapping = {key: {'column': get_column_letter(index + 1), 'heading': text(rows[0][index])}
@@ -352,6 +402,9 @@ def _read_batches(path):
     batches = []
     row_issues = []
     current = None
+    legacy_source_col = cols.get('legacy_cod_source')
+    archived_block = False
+    archived_records = []
     summary_labels = {'total', 'subtotal', 'grandtotal', 'totalweight', 'totalweightkg', 'totalweightinkg'}
     header_signature = tuple(norm(value) for value in rows[0])
 
@@ -372,6 +425,29 @@ def _read_batches(path):
                 f'Excel row {excel_row} repeats the register headings. The row was ignored; other clients remain available.')
             continue
         case_id = read_cell_text('sn', raw[cols['sn']], excel_row)
+        if legacy_source_col is not None and case_id:
+            archived_block = norm(raw[legacy_source_col]) == 'completedcod'
+        if archived_block:
+            current = None
+            if re.fullmatch(r'[0-9]{1,12}', case_id):
+                archived_serials.add(int(case_id))
+            cod = ''
+            if 'cod_no' in cols:
+                cod = read_cell_text('cod_no', raw[cols['cod_no']], excel_row)
+                if cod and not cod.startswith('='):
+                    archived_cods.append({'sheet': sheet_name, 'row': excel_row,
+                                          'reserved_cod_numbers': [cod]})
+            if case_id:
+                archived_records.append({
+                    'case_id': case_id, 'source_sheet': sheet_name, 'source_row': excel_row,
+                    'historical_archive': True, 'issued': 'Completed', 'cod_no': cod,
+                    'inward_date': excel_date(raw[cols['inward_date']], epoch, parse_date),
+                    'cod_date': (excel_date(raw[cols['cod_date']], epoch, parse_date)
+                                 if 'cod_date' in cols else None),
+                    **{key: text(raw[cols[key]]) for key in ('supplier', 'location', 'form6', 'reference')
+                       if key in cols},
+                })
+            continue
         item_label = text(raw[cols['item']])
         # Notes with no certificate/material data are not new company records.
         if re.match(r'^(?:note|notes|remark|remarks)\s*:', case_id, re.I) and not any(
@@ -643,7 +719,10 @@ def _read_batches(path):
             issue = f'Form 6 number {batch["form6"]} is repeated on more than one inward. Correct the duplicate in Excel before creating a certificate.'
             batch['issues'].append(issue)
             batch['blocking_issues'].append(issue)
-    return ParsedBatches(batches, row_issues)
+    return ParsedBatches(batches, row_issues, legacy_mis=legacy_mis,
+                         consolidated_mis=consolidated_mis,
+                         archived_cods=archived_cods, archived_serials=archived_serials,
+                         archived_records=archived_records)
 
 
 def inward_details_complete(batch, as_of=None):
@@ -706,6 +785,28 @@ def status_value(value):
 def effective_certificate_status(batch, record=None, completion_ack=None):
     """Normalize the worksheet status, including legacy labels from old installs."""
     return status_value(batch.get("_recycling_status", batch.get("issued")))
+
+
+def recycling_issuance_issues(batch, as_of=None):
+    """List missing inward facts and the identifiers needed to issue a certificate."""
+    issues = source_value_issues(batch, as_of)
+    kind = norm(batch.get('certificate_type') or 'standard')
+    if kind in {'standard', 'standardcod', 'recycling'} and not text(batch.get('form6')):
+        issues.append('Form 6 number is required to create the certificate.')
+    if not text(batch.get('reference')):
+        issues.append('Reference number is required to create the certificate.')
+    return issues
+
+
+def checked_recycling_status(batch, as_of=None):
+    """Reclassify only pending work using the current, saved inward details."""
+    if supplier_is_always_not_applicable(batch.get('supplier')):
+        return 'na'
+    state = effective_certificate_status(batch)
+    if state in {'blank', 'ready', 'alert'}:
+        return ('ready' if inward_details_complete(batch, as_of)
+                and not recycling_issuance_issues(batch, as_of) else 'alert')
+    return state
 
 
 def aggregate_inward_status(recycling_status, hdd_statuses=()):

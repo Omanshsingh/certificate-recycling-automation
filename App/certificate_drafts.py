@@ -5,12 +5,13 @@ from contextlib import ExitStack
 from datetime import date, datetime
 import json
 from pathlib import Path
+import re
 import shutil
 import uuid
 from zipfile import BadZipFile
 from openpyxl.utils.exceptions import InvalidFileException
 
-from certificate_core import (certificate_number, material_items, number, parse_date, read_batches,
+from certificate_core import (certificate_number, cod_reservation_rows, material_items, number, parse_date, read_batches,
                               status_value, supplier_is_always_not_applicable)
 from certificate_templates import TEMPLATE_NAMES, layout_warnings, make_template_certificate, template_id, validate_fields, current_warnings
 from run_certificates import _safe_cod_name, certificate_filename, find_certificate, cod_identity, numbering_plan
@@ -211,19 +212,18 @@ def _save_draft_locked(root, plant, details, data, record_id=None):
 
 def numbering_sources(root, settings):
     batches, warnings = [], []
-    for index, value in enumerate(settings.get("workbook_paths", []), 1):
+    paths = settings.get("workbook_paths", [])
+    for index, value in enumerate(paths, 1):
         if not value:
-            warnings.append(f"Plant {index} workbook is not connected; confirm that the COD does not duplicate an existing certificate before sending.")
+            if not any(paths):
+                warnings.append(f"Plant {index} workbook is not connected; confirm that the COD does not duplicate an existing certificate before sending.")
             continue
         try:
             parsed = read_batches(Path(value))
             for batch in parsed:
                 batch["source_id"] = f"plant{index}"
                 batches.append(batch)
-            for issue in getattr(parsed, 'row_issues', ()):
-                if issue.get('reserved_cod_numbers'):
-                    batches.append({'source_id': f'plant{index}', 'case_id': '',
-                                    'reserved_cod_numbers': issue['reserved_cod_numbers']})
+            batches.extend(cod_reservation_rows(parsed, f'plant{index}'))
         except (OSError, ValueError, BadZipFile, InvalidFileException) as exc:
             warnings.append(f"Plant {index} workbook could not be checked for existing CODs: {exc}. Verify the COD before sending.")
     return batches, warnings
@@ -437,8 +437,7 @@ def manual_rows(root, as_of=None, records=None, *, history=None):
         else:
             status = _issued_status(root, status, receipt, path, origins)
         warnings = current_warnings(record.get("warnings", []))
-        if (requested and not has_issued_certificate and details.get('certificate_type') == 'destruction'
-                and status in {'ready', 'alert'}):
+        if requested and not has_issued_certificate and details.get('certificate_type') == 'destruction' and status != 'na':
             from destruction_certificate import content_issues
             fields = details.get('certificate_fields')
             required_details = content_issues(
@@ -481,6 +480,33 @@ def manual_rows(root, as_of=None, records=None, *, history=None):
             "age_days": age, "pdf_missing": missing, "attention_pending": pending_hdd,
         })
     return rows
+
+
+def linked_hdd_statuses_by_inward(root, records, as_of=None, *, history=None):
+    """Read each linked HDD once, using the same status and warnings as Companies."""
+    linked = []
+    by_inward = {}
+    for record in records:
+        details = record['details']
+        link = details.get('destruction_source') or {}
+        if (details.get('certificate_type') == 'destruction' and not record.get('detached_inward')
+                and not link.get('record_id') and link.get('plant') in {'plant1', 'plant2'}):
+            linked.append(record)
+            by_inward.setdefault((link['plant'], str(link['case_id']).strip().casefold()), [])
+    if not linked:
+        return by_inward
+    for row in manual_rows(root, as_of, records=linked, history=history):
+        state = status_value(row['certificate_status'])
+        if state == 'na':
+            continue
+        if state == 'ready' and (row.get('system_alert') or any(
+                not re.match(r'^Excel is open or in use\. Showing its saved contents'
+                             r'|^Reference .+ (?:already appears in|is also used by) ',
+                             str(warning).strip(), re.I) for warning in row.get('warnings', []))):
+            state = 'alert'
+        link = row['destruction_source']
+        by_inward[(link['plant'], str(link['case_id']).strip().casefold())].append(state)
+    return by_inward
 
 
 def reconcile_manual(root):

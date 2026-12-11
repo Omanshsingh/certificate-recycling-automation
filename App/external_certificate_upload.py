@@ -9,7 +9,7 @@ import uuid
 
 from certificate_core import batch_content, number, parse_date, read_batches, status_value
 from certificate_drafts import clean_details, current_record_pdf, read_register, register_path, write_register
-from certificate_inventory import (cod_conflicts, filename_cod, identity, issuance_paths,
+from certificate_inventory import (certificate_destination, cod_conflicts, filename_cod, identity, issuance_paths,
                                    safe_certificate_path, scan_inventory, text_identifiers)
 from certificate_templates import TEMPLATE_NAMES, template_id
 from identifier_rules import require_unique, workspace_batches
@@ -82,15 +82,19 @@ def _image_pdf(payload):
         raise ValueError('This image could not be opened. Choose a readable PNG or JPEG.') from exc
 
 
-def stage_upload(root, payload, *, content_type='application/pdf', filename=''):
+def stage_upload(root, payload, *, content_type='application/pdf', filename='', file_only=False):
     if not 0 < len(payload) <= UPLOAD_LIMIT:
         raise ValueError('Choose a certificate file under 50 MB.')
     if content_type in {'image/png', 'image/jpeg'}:
         payload = _image_pdf(payload)
     if len(payload) > UPLOAD_LIMIT:
         raise ValueError('This image is too large to save as a PDF. Choose a smaller image.')
-    cods, references = _inspect(root, payload)
-    named_cod = filename_cod(filename) if filename else None
+    if file_only:
+        checked_reader(payload)
+        cods, references = [], []
+    else:
+        cods, references = _inspect(root, payload)
+    named_cod = filename_cod(filename) if filename and not file_only else None
     if named_cod and not _valid_cod(named_cod):
         named_cod = None
     detected_cod = cods[0] if len(cods) == 1 else ''
@@ -297,17 +301,17 @@ def save_upload(root, backup_dir, body):
     if slot_type is not None and slot_type not in TEMPLATE_NAMES:
         raise ValueError('Refresh the upload list and choose a valid certificate slot.')
     submitted = body.get('details')
-    if replacing and isinstance(submitted, dict):
-        submitted = {'certificate_type':slot_type or 'standard', 'cod_date':submitted.get('cod_date')}
-    elif slot_type:
-        submitted = dict(submitted or {}, certificate_type=slot_type)
+    attached = replacing or target is not None
+    if attached:
+        # A file upload has no authority to edit the selected certificate.
+        requested_type = submitted.get('certificate_type') if isinstance(submitted, dict) else None
+        submitted = {'certificate_type':slot_type or requested_type or 'standard'}
     kind = submitted.get('certificate_type') if isinstance(submitted, dict) else None
     if not isinstance(kind, str) or kind not in TEMPLATE_NAMES:
         raise ValueError('Choose the certificate type.')
     details = clean_details(submitted)
-    reviewed_cod = details['cod_no']
     issued_date = parse_date(details['cod_date'])
-    if not issued_date or issued_date > date.today():
+    if not attached and (not issued_date or issued_date > date.today()):
         raise ValueError('Enter the certificate issue date. It cannot be in the future.')
     if details['inward_date'] and not parse_date(details['inward_date']):
         raise ValueError('Enter a valid received date.')
@@ -315,7 +319,6 @@ def save_upload(root, backup_dir, body):
         details['inward_date'] = parse_date(details['inward_date']).isoformat()
     if details['certificate_weight'] and (number(details['certificate_weight']) or 0) <= 0:
         raise ValueError('Enter a positive certificate weight in kg.')
-    details['cod_date'] = issued_date.isoformat()
     revision = body.get('expected_revision')
     local_parent_id = target.get('record_id') if isinstance(target, dict) and not replacing else None
     if local_parent_id is not None:
@@ -326,17 +329,13 @@ def save_upload(root, backup_dir, body):
     elif target is not None and (not isinstance(target, dict) or target.get('plant') not in ('plant1', 'plant2')
                                  or not isinstance(target.get('sn'), str) or not target['sn'].strip()):
         raise ValueError('Choose an Excel inward.')
-    app_only = not replacing and target is None and local_parent_id is None
     with run_lock(root), ExitStack() as stack:
         recover_issuances(root)
         require_revision(root, revision)
         payload = stage.read_bytes()
         if not 0 < len(payload) <= UPLOAD_LIMIT:
             raise ValueError('Choose a PDF smaller than 50 MB.')
-        if replacing or app_only:
-            checked_reader(payload)
-        else:
-            printed, _ = _inspect(root, payload)
+        checked_reader(payload)
         digest = digest_bytes(payload)
         session = None
         source = None
@@ -368,21 +367,22 @@ def save_upload(root, backup_dir, body):
                 raise ValueError('This inward is missing or its SN is repeated. Check Excel and refresh.')
             source = matches[0]
             if not replacing:
+                if kind != 'destruction' and kind != source.get('certificate_type', 'standard'):
+                    raise ValueError('The selected certificate type changed. Reopen Review & edit and try again.')
                 fields = dict(source.get('certificate_fields') or {}) if kind == source.get('certificate_type') else {}
-                if submitted.get('certificate_fields'):
-                    fields.update(details['certificate_fields'])
-                weight = details['certificate_weight']
                 details.update(batch_content(source), **{key: source.get(key, '') for key in FIELDS})
                 received = source['inward_date']
                 details.update(certificate_type=kind, certificate_fields=fields,
                                inward_date=received.isoformat() if received else '',
-                               certificate_weight=weight or source.get('certificate_weight') or '')
+                               certificate_weight=source.get('certificate_weight') or '')
                 if kind == 'destruction':
                     details['items'] = []
         is_hdd = bool(source and kind == 'destruction')
         workbook_record = bool(source and not is_hdd)
         source_kind = 'workbook' if workbook_record else 'manual'
         existing_cod = source.get('cod_no') if workbook_record else ''
+        recorded_date = source.get('cod_date') if workbook_record else None
+        receipt = None
         prior_receipt = None
         restoring_missing_pdf = False
         inventory = None
@@ -397,6 +397,7 @@ def save_upload(root, backup_dir, body):
                 raise ValueError('Choose an issued certificate with a current PDF.')
             previous_details = source if workbook_record else existing['details']
             existing_cod = previous_details['cod_no']
+            recorded_date = previous_details.get('cod_date')
             if not existing_cod:
                 raise ValueError('The current certificate needs a COD before its PDF can be replaced.')
             if is_hdd and identity(source.get('hdd_cod_no')) != identity(existing_cod):
@@ -418,51 +419,59 @@ def save_upload(root, backup_dir, body):
             # when replacing only the PDF.
             details = dict(previous_details)
             kind = template_id(details.get('certificate_type'))
-            details.update(certificate_type=kind, cod_date=issued_date.isoformat())
+            details['certificate_type'] = kind
 
         if (is_hdd or local_parent_id) and not replacing:
             if local_parent_id:
                 parent = next((record for record in register['records'] if record['id'] == local_parent_id), None)
                 if not parent or parent['details']['certificate_type'] == 'destruction':
                     raise ValueError('The linked certificate could not be found. Refresh and choose it again.')
-                parent_details = parent['details']
-                case_id = (parent.get('removed_inward') or {}).get('case_id') or parent_details.get('case_id') or local_parent_id
+                case_id = (parent.get('removed_inward') or {}).get('case_id') or parent['details'].get('case_id') or local_parent_id
                 link = {'plant':None, 'case_id':case_id, 'record_id':local_parent_id}
-                details.update({key:parent_details.get(key, '') for key in EDITABLE_CERTIFICATE_FIELDS},
-                               case_id=case_id, items=[])
             else:
                 if source.get('certificate_type') == 'destruction' and source.get('cod_no'):
                     raise ValueError('This inward already has a Data Destruction certificate. Open its record to review it.')
                 link = {'plant':plant, 'case_id':source['case_id']}
-            details['destruction_source'] = link
             linked = [record for record in register['records']
                       if (candidate := record['details'].get('destruction_source'))
                       and record['details'].get('certificate_type') == 'destruction'
                       and (candidate.get('record_id') == local_parent_id if local_parent_id
                            else not candidate.get('record_id') and candidate.get('plant') == plant
                            and str(candidate.get('case_id', '')).strip().casefold() == source['case_id'].strip().casefold())]
-            if len(linked) > 1 or (source and source.get('hdd_cod_no')):
+            if len(linked) > 1:
                 raise ValueError('This inward already has a Data Destruction certificate. Open its record to review it.')
             existing = linked[0] if linked else None
-            if existing and (existing['details'].get('cod_no') or status_value(existing.get('status')) == 'na'):
+            if existing and status_value(existing.get('status')) == 'na':
                 raise ValueError('Review the existing Data Destruction record before uploading a certificate.')
             if not existing or existing.get('destruction_requested') is False:
                 raise ValueError('Add Data Destruction in the client’s Review & edit screen before attaching its PDF.')
-            details.update(existing['details'], cod_date=issued_date.isoformat(), case_id=link['case_id'])
+            details = dict(existing['details'], case_id=link['case_id'])
+            if source:
+                details['supplier'] = source['supplier']
+            tracked_cod = (source or {}).get('hdd_cod_no')
+            existing_cod = details.get('cod_no') or tracked_cod
+            if tracked_cod and identity(tracked_cod) != identity(existing_cod):
+                raise ValueError('The HDD certificate and Excel inward have different CODs. Check the linked entries.')
+            recorded_date = details.get('cod_date') or (source or {}).get('hdd_cod_date')
+            prior_receipt = latest_issuance(root, 'manual', plant, existing['id'])
+            if prior_receipt and identity(prior_receipt.get('cod')) != identity(existing_cod):
+                raise ValueError('The recorded HDD number differs from the selected certificate.')
+            if existing_cod and current_record_pdf(root, existing, receipt=prior_receipt):
+                raise ValueError('A PDF for this certificate is already available. Refresh and select it before uploading.')
+            restoring_missing_pdf = bool(prior_receipt)
         if not details['supplier']:
             raise ValueError('Enter the company name.')
         if workbook_record and not replacing:
-            if (status_value(source.get('_recycling_status', source['issued'])) not in {'blank', 'alert', 'ready', 'generated_manual'}
-                    or source.get('external_pdf') or source.get('pdf_recovery_pending')):
+            if status_value(source.get('_recycling_status', source['issued'])) not in {'blank', 'alert', 'ready', 'generated_manual'}:
                 raise ValueError('This client already has a certificate. Select its current certificate in the client list to replace the PDF.')
             prior_receipt = latest_issuance(root, 'workbook', plant, source['case_id'])
-            if prior_receipt:
+            if prior_receipt or source.get('external_pdf') or source.get('pdf_recovery_pending'):
                 # A workbook status can be Ready even though the app still has
                 # a committed issuance receipt (for example, after its PDF was
-                # moved or deleted). Let Add PDF restore that same certificate
+                # moved or deleted). Restore the same certificate
                 # with its existing COD, but never create a second copy while
                 # the receipt's PDF is still available.
-                if (not existing_cod or identity(prior_receipt.get('cod')) != identity(existing_cod)):
+                if not existing_cod or (prior_receipt and identity(prior_receipt.get('cod')) != identity(existing_cod)):
                     raise ValueError('The recorded certificate number differs from Excel. Refresh and review this inward before uploading.')
                 inventory = scan_inventory(root, force=True)
                 current = find_certificate(root / 'Certificates', dict(source, source_id=plant),
@@ -470,29 +479,19 @@ def save_upload(root, backup_dir, body):
                 if current:
                     raise ValueError('A PDF for this certificate is already available. Refresh and select it before uploading.')
                 restoring_missing_pdf = True
-        if replacing:
+        if attached:
+            previous_issue = receipt or prior_receipt or {}
+            issued_date = parse_date(recorded_date) or parse_date(previous_issue.get('certificate_date')) or date.today()
+        details['cod_date'] = issued_date.isoformat()
+        if existing_cod:
             cod = existing_cod
-        elif app_only:
-            inventory = scan_inventory(root, force=True)
-            cod = numbering_plan(batches, load_settings(root), root / 'Certificates',
-                                 inventory=inventory)['next_cod']
         else:
-            printed_numbers = {identity(value) for value in printed}
-            # Keep the selected inward's assigned COD stable. PDF text can be
-            # stale or belong to a different file; only use it to seed a COD
-            # when the inward has not been assigned one yet.
-            cod = existing_cod or reviewed_cod or (printed[0] if len(printed) == 1 else '')
-            if not cod:
-                if len(printed) > 1:
-                    raise ValueError('The PDF text has more than one possible COD. Enter the number printed beside "Certificate No.".')
-                raise ValueError('The app could not read a COD. Enter the number printed on this certificate.')
-            if printed_numbers and identity(cod) not in printed_numbers:
-                raise ValueError('The COD must match a number printed on the PDF. Check the file and try again.')
+            inventory = scan_inventory(root, force=True) if inventory is None else inventory
+            cod = numbering_plan(batches, load_settings(root), root / 'Certificates', inventory=inventory,
+                                 starting_cod=body.get('starting_cod') if attached else None)['next_cod']
         if not _valid_cod(cod):
-            raise ValueError('Enter the certificate number exactly as it appears on the PDF.')
+            raise ValueError('The selected certificate needs a valid COD. Check the record and try again.')
         _safe_cod_name(cod)
-        if existing_cod and identity(existing_cod) != identity(cod):
-            raise ValueError(f'This inward has COD {existing_cod}. Choose the corresponding PDF.')
         details['cod_no'] = cod
         conflict = workbook_cod_ownership_issue(
             {'source_id':plant if workbook_record else None, 'case_id':source['case_id'] if workbook_record else None,
@@ -500,20 +499,38 @@ def save_upload(root, backup_dir, body):
         if conflict:
             raise ValueError(conflict)
         if any(identity(row.get('hdd_cod_no')) == identity(cod) for row in batches
-               if not (replacing and is_hdd and row is source)):
+               if not (is_hdd and row is source)):
             raise ValueError(f'COD {cod} is already assigned to a Data Destruction certificate.')
         if inventory is None:
             inventory = scan_inventory(root, force=True)
-        recovery_paths = ([prior_receipt.get('pdf_path')] if restoring_missing_pdf
-                          and isinstance(prior_receipt.get('pdf_path'), str) else [])
+        recovery_path = (prior_receipt or {}).get('pdf_path') if restoring_missing_pdf else None
+        if not recovery_path and restoring_missing_pdf and workbook_record:
+            previous_file = (source.get('external_pdf') or {}).get('path')
+            if previous_file:
+                recovery_path = 'Certificates/' + previous_file
+        if not replacing and not recovery_path and existing and existing_cod:
+            previous_file = existing.get('pdf_relative_path') or existing.get('pdf_filename')
+            if previous_file:
+                recovery_path = 'Certificates/' + previous_file
+        recovery_paths = [recovery_path] if recovery_path else []
         duplicates = [] if replacing else [entry for entry in inventory['entries'] if entry.get('sha256') == digest]
         previously_used = not replacing and (bool(duplicates) or _was_issued_before(root, digest))
         if cod_conflicts(inventory, cod, allowed_paths=[entry['path'] for entry in duplicates]
                          + permitted_paths + recovery_paths):
             raise ValueError(f'COD {cod} is already used by another PDF. Check the certificate number.')
         require_revision(root, revision, overrides)
-        destination = current if replacing else safe_certificate_path(root, certificate_filename(details, cod=cod))
+        if replacing:
+            destination = current
+        elif recovery_path:
+            if not recovery_path.startswith('Certificates/'):
+                raise ValueError('The previous PDF path is invalid. Check the selected certificate.')
+            destination = safe_certificate_path(root, recovery_path.removeprefix('Certificates/'),
+                                                expected_sha=(prior_receipt or {}).get('pdf_sha256'))
+        else:
+            destination = certificate_destination(root, certificate_filename(details, cod=cod))
         if not replacing and destination.exists():
+            if attached:
+                raise ValueError('A file already uses this certificate’s filename. Check it in Saved certificates before uploading.')
             stem = destination.stem.removesuffix('_HDD') if kind == 'destruction' else destination.stem
             suffix = '_HDD.pdf' if kind == 'destruction' else '.pdf'
             for _ in range(5):
@@ -550,9 +567,7 @@ def save_upload(root, backup_dir, body):
             cod=cod, issued_date=issued_date, before=source if workbook_record else old_record,
             after=details, old_paths=previous_paths, companion_source=companion, external_upload=True,
             external_replacement=replacing, retain_existing=replacing and previous_paths[current] == digest,
-            assigned_upload_cod=(app_only
-                                 or (replacing and bool(receipt and receipt.get('assigned_upload_cod')))
-                                 or (restoring_missing_pdf and bool(prior_receipt.get('assigned_upload_cod')))))
+            assigned_upload_cod=True)
         try:
             if replacing and {root / item['path']: item['sha256'] for item in transaction.data['previous_pdfs']} != previous_paths:
                 raise ValueError('The current PDF changed during the upload. Refresh and review it again.')

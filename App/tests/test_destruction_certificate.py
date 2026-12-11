@@ -3,6 +3,7 @@ from datetime import date
 from io import BytesIO
 import json
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 from zipfile import ZipFile
 import xml.etree.ElementTree as ET
@@ -59,6 +60,55 @@ class DestructionTests(unittest.TestCase):
         row = manual_rows(self.root, as_of=AS_OF, records=[dict(request, details=details)])[0]
         self.assertEqual(row['certificate_status'], 'ready')
         self.assertTrue(row['destruction_pending'])
+
+    def test_refresh_keeps_excel_alert_and_app_statuses_separate(self):
+        from certificate_core import read_batches
+        from openpyxl import load_workbook
+
+        template = Path(__file__).resolve().parents[1] / 'templates' / 'Certificate of Recycling.png'
+        sandbox_templates = self.root / 'App' / 'templates'
+        sandbox_templates.mkdir(parents=True)
+        shutil.copyfile(template, sandbox_templates / template.name)
+        write_register(self.paths[0], case_id='CLIENT1')
+        request_id = request_for_inward(self.root, 'plant1', 'CLIENT1')
+        with patch.object(web_app, 'ROOT', self.root), \
+                patch.object(web_app, 'BACKUP_DIR', self.root / 'backups'), \
+                patch.object(web_app, 'RESULTS_PATH', self.root / 'Data' / 'Reports' / 'Latest Results.json'):
+            def statuses():
+                state = web_app.refresh()
+                recycling = web_app.target_row(state, ('plant1', 'CLIENT1'))
+                hdd = next(row for row in state['rows'] if row.get('record_id') == request_id)
+                shared = read_batches(self.paths[0])[0]['excel_status']
+                return shared, recycling['certificate_status'], hdd['certificate_status']
+
+            self.assertEqual(statuses(), ('Alert', 'ready', 'alert'))
+            self.assertEqual(statuses(), ('Alert', 'ready', 'alert'))
+
+            details = read_register(self.root)['records'][0]['details']
+            details['certificate_fields'] = self.details()['certificate_fields']
+            save_draft(self.root, 'plant1', details, request_id)
+            self.assertEqual(statuses(), ('Ready', 'ready', 'ready'))
+
+            book = load_workbook(self.paths[0])
+            book.active['I2'] = None
+            book.save(self.paths[0])
+            book.close()
+            self.assertEqual(statuses(), ('Alert', 'alert', 'ready'))
+
+            book = load_workbook(self.paths[0])
+            book.active['I2'] = 'FORM-RESTORED'
+            book.save(self.paths[0])
+            book.close()
+            details['certificate_fields'] = {}
+            save_draft(self.root, 'plant1', details, request_id)
+            self.assertEqual(statuses(), ('Alert', 'ready', 'alert'))
+            report = {}
+            created, _, _ = web_app.run(self.paths, self.root, as_of=AS_OF,
+                                        selected=('plant1', 'CLIENT1'), progress=None, report_sink=report)
+            self.assertEqual(created, 1, [row['detail'] for row in report['rows']])
+            batch = read_batches(self.paths[0])[0]
+            self.assertEqual((batch['excel_status'], batch['_recycling_status']), ('Alert', 'Generated'))
+            self.assertEqual(statuses(), ('Alert', 'generated', 'alert'))
 
     def test_international_client_can_issue_without_an_inward_or_weight(self):
         result = generate_draft(self.root, 'plant2', self.details(), as_of=AS_OF)

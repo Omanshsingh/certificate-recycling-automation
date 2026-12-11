@@ -46,8 +46,6 @@ def main(root=None, reminder_only=False):
             return 0
         paths = settings.get("workbook_paths", ["", ""])
         connected = any(str(value).strip() for value in paths)
-        if connected and (len(paths) != 2 or not all(paths)):
-            raise ValueError("Open the certificate app and save both plant workbooks in Settings.")
         from run_certificates import run
         result = None
         last_error = None
@@ -58,7 +56,9 @@ def main(root=None, reminder_only=False):
                     run(paths, root, check_only=True, progress=lambda _: None, report_sink=snapshot)
                 from certificate_drafts import reconcile_manual, manual_rows
                 reconcile_manual(root)
-                snapshot['rows'] = [row for row in snapshot.get('rows', []) if row.get('source_kind') != 'manual'] + manual_rows(root)
+                if sum(bool(path) for path in paths) != 1:
+                    snapshot['rows'] = [row for row in snapshot.get('rows', [])
+                                        if row.get('source_kind') != 'manual'] + manual_rows(root)
                 result = snapshot
                 break
             except (LockBusyError, RuntimeError) as exc:
