@@ -40,7 +40,7 @@ from certificate_inventory import (scan_inventory, cod_conflicts, verify_publica
                                    issuance_paths, record_issuance, certificate_destination, filename_cod,
                                    unresolved_cod_entries, cod_recovery_message)
 from issuance_safety import (IssuanceTransaction, recover_issuances, latest_issuance,
-                             audit_records, workbook_receipt_conflict,
+                             audit_records, connected_records, workbook_receipt_conflict,
                              LOOKUP_RECEIPT, current_pdf_is_healthy, digest_bytes)
 
 
@@ -537,7 +537,8 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                                     by_serial.setdefault(str(batch['case_id']).strip().casefold(), batch)
                                 batches_by_plant[plant] = by_serial
                             source = batches_by_plant[plant].get(str(link.get('case_id')).strip().casefold())
-                            if workbook_only and (source is None or not linked_hdd_matches_workbook(source, hdd)):
+                            if (workbook_only or (source and 'legacy_cod_source' in source.get('column_mapping', {}))) and (
+                                    source is None or not linked_hdd_matches_workbook(source, hdd)):
                                 continue
                             if source is None:
                                 repaired = recover_hdd_tracking_link(
@@ -583,7 +584,7 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                         batch.pop('_workbook_read_only', None)
                         batch['_preflight_read_only'] = True
                 history = {(entry.get('plant'), str(entry.get('key')).strip().casefold()): entry
-                           for entry in audit_records(root)
+                           for entry in connected_records(root, paths=paths)
                            if entry.get('source_kind') == 'workbook' and entry.get('state') == 'complete'}
                 from certificate_drafts import linked_hdd_statuses_by_inward, read_register
                 manual_records = read_register(root)['records']
@@ -657,13 +658,18 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                 mark_conflicts(batches, manual_records)
                 renumbered = False
                 finish_stage('validation')
-                linked_records = manual_records
-                if workbook_only:
+                def linked_to_current_registers(records):
                     from hdd_workbook import records_linked_to_workbook
-                    linked_records = []
+                    linked = []
                     for plant in {batch["source_id"] for batch in batches}:
                         plant_batches = [batch for batch in batches if batch["source_id"] == plant]
-                        linked_records.extend(records_linked_to_workbook(manual_records, plant, plant_batches))
+                        if workbook_only or 'legacy_cod_source' in plant_batches[0].get('column_mapping', {}):
+                            linked.extend(records_linked_to_workbook(records, plant, plant_batches))
+                        else:
+                            linked.extend(r for r in records if (r['details'].get('destruction_source') or {}).get('plant') == plant)
+                    return linked
+
+                linked_records = linked_to_current_registers(manual_records)
                 hdd_statuses = (linked_hdd_statuses_by_inward(root, linked_records, as_of)
                                 if not read_only_preflight else {})
                 for index, batch in enumerate(batches):
@@ -685,8 +691,12 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                             report.maintenance_notes.append({'plant': plant, 'detail': order_warning})
 
                 if renumbered:
+                    # Report the new row positions and links on the first refresh.
+                    batches.sort(key=lambda row: (row['source_id'], row['source_row']))
+                    linked_records = linked_to_current_registers(read_register(root)['records'])
+                    hdd_statuses = linked_hdd_statuses_by_inward(root, linked_records, as_of)
                     history = {(entry.get('plant'), str(entry.get('key')).strip().casefold()): entry
-                               for entry in audit_records(root)
+                               for entry in connected_records(root, paths=paths)
                                if entry.get('source_kind') == 'workbook' and entry.get('state') == 'complete'}
                     inventory = report.certificate_inventory = scan_inventory(root, persist=True)
 

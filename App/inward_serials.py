@@ -50,9 +50,9 @@ def unbind_workbook(path):
 
 
 def reserved_workbook_serials(root, plant):
-    from issuance_safety import audit_records
+    from issuance_safety import connected_records
     return {
-        int(key) for receipt in audit_records(root)
+        int(key) for receipt in connected_records(root)
         if receipt.get('state') == 'complete' and receipt.get('source_kind') == 'workbook'
         and receipt.get('plant') == plant
         and re.fullmatch(r'\d{1,12}', key := str(receipt.get('key', '')).strip())
@@ -185,7 +185,7 @@ def resequence_added_inward(data, added, original_data, *, root, plant, request_
                                 UnsupportedReorderError)
     from register_reader import load_workbook
     from openpyxl.utils import get_column_letter
-    from issuance_safety import audit_records, workbook_receipt_conflict
+    from issuance_safety import connected_records, workbook_receipt_conflict
     from certificate_drafts import read_register
 
     before = read_batches(BytesIO(data))
@@ -217,11 +217,15 @@ def resequence_added_inward(data, added, original_data, *, root, plant, request_
         raise ValueError('Some SNs are repeated in this plant. Give each existing entry its own SN before adding another.')
     old_numeric = [row for row in original if row['source_sheet'] == added['source_sheet']
                    and re.fullmatch(r'\d{1,12}', row['case_id'])]
-    first = min([int(row['case_id']) for row in old_numeric] or [1])
+    if before.consolidated_mis:
+        numeric = [row for row in before if row['source_sheet'] == added['source_sheet']]
+        first = 1
+    else:
+        first = min([int(row['case_id']) for row in old_numeric] or [1])
     renumber = {}
     for number, row in enumerate(numeric, first):
         old = row['case_id']
-        new = old if int(old) == number else str(number).zfill(len(old)) if old.startswith('0') else str(number)
+        new = str(number) if before.consolidated_mis or not old.startswith('0') else str(number).zfill(len(old))
         if new != old:
             renumber[old] = new
     final_sn = renumber.get(added['case_id'], added['case_id'])
@@ -238,7 +242,7 @@ def resequence_added_inward(data, added, original_data, *, root, plant, request_
     moves_by_key = {old.strip().casefold(): new for old, new in changes.items()}
     moving_receipts = {}
     receipts_by_key = {}
-    for receipt in audit_records(root):
+    for receipt in connected_records(root):
         if not (receipt.get('state') == 'complete' and receipt.get('source_kind') == 'workbook'
                 and receipt.get('plant') == plant):
             continue
@@ -261,19 +265,26 @@ def resequence_added_inward(data, added, original_data, *, root, plant, request_
             if conflict:
                 raise UnsafeSerialResequence(conflict)
     links['receipts'].update(moving_receipts)
-    for record in read_register(root)['records']:
+    records = read_register(root)['records']
+    if before.consolidated_mis:
+        from hdd_workbook import records_linked_to_workbook
+        records = records_linked_to_workbook(records, plant, original)
+    for record in records:
         link = record['details'].get('destruction_source')
         if isinstance(link, dict) and not link.get('record_id') and link.get('plant') == plant and link.get('case_id') in changes:
             links['manual_sources'][record['id']] = changes[link['case_id']]
+    from workflow_support import load_settings, workbook_slots
+    path = workbook_slots(load_settings(root)['workbook_paths'])[int(plant[-1]) - 1]
     for journal_path in (Path(root) / 'Data' / 'Client Additions').glob('*.json'):
         journal = json.loads(journal_path.read_text(encoding='utf-8'))
         current = links['additions'].get(journal_path.stem, journal.get('sn'))
-        if journal.get('plant') == plant and current in changes:
+        if (journal.get('plant') == plant and current in changes
+                and (not journal.get('path') or Path(journal['path']).resolve() == path)):
             links['additions'][journal_path.stem] = changes[current]
     if request_id is not None:
         links['additions'][request_id] = final_sn
     rebuilt = {}
-    numeric_aliases = {int(old):new for old,new in renumber.items()}
+    numeric_aliases = {int(old):new for old,new in renumber.items() if re.fullmatch(r'\d{1,12}', old)}
     for key, value in saved.items():
         try:
             identity = json.loads(key)
@@ -306,7 +317,8 @@ def resequence_added_inward(data, added, original_data, *, root, plant, request_
                     cell = sheet.cell(row_number, cols['sn'] + 1)
                     if row_number != row['source_row']:
                         raw_sn = text(cell.value)
-                        if raw_sn != row['case_id'] and not (re.fullmatch(r'\d{1,12}', raw_sn)
+                        if raw_sn != row['case_id'] and not (re.fullmatch(r'\d{1,12}', row['case_id'])
+                                                             and re.fullmatch(r'\d{1,12}', raw_sn)
                                                              and int(raw_sn) == int(row['case_id'])):
                             continue
                     if cell.data_type == 'f':
@@ -336,15 +348,18 @@ def resequence_date_ordered_inwards(data, original_data, *, root, plant):
     rows = read_batches(BytesIO(data))
     if rows.legacy_mis and not rows.consolidated_mis:
         return data, {}
-    numeric = [row for row in rows if re.fullmatch(r'\d{1,12}', row['case_id'])]
-    numbers = [int(row['case_id']) for row in numeric]
-    if not numbers:
-        return data, {}
-    expected = list(range(min(numbers), min(numbers) + len(numbers)))
-    if numbers == expected:
-        return data, {}
+    if rows.consolidated_mis:
+        if all(row['case_id'] == str(i) for i, row in enumerate(rows, 1)):
+            return data, {}
+        anchor = rows[0]
+    else:
+        numeric = [row for row in rows if re.fullmatch(r'\d{1,12}', row['case_id'])]
+        numbers = [int(row['case_id']) for row in numeric]
+        if not numbers or numbers == list(range(min(numbers), min(numbers) + len(numbers))):
+            return data, {}
+        anchor = numeric[0]
     updated, _, changes = resequence_added_inward(
-        data, numeric[0], original_data, root=root, plant=plant, request_id=None)
+        data, anchor, original_data, root=root, plant=plant, request_id=None)
     return updated, changes
 
 

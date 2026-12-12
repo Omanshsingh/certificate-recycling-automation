@@ -18,7 +18,7 @@ from register_protection import externally_protected, remove_issued_inward_prote
 from certificate_core import batch_content, read_batches, select_register, status_value, text
 from certificate_inventory import scan_inventory
 from certificate_drafts import read_register
-from issuance_safety import audit_records
+from issuance_safety import connected_records
 from workbook_metadata import remove_details
 from workbook_store import WorkbookSession, _attributes, _element, _sheet_member
 from workflow_support import load_settings, run_lock, save_json
@@ -119,17 +119,19 @@ def _prepare(root, body, data):
     plant, sn = body.get('plant'), body.get('sn')
     # A cleared COD/status must not hide a previously created certificate.
     if any(r.get('source_kind') == 'workbook' and r.get('plant') == plant and _key(r.get('key')) == _key(sn)
-           and r.get('state') != 'rolled_back' for r in audit_records(root)):
+           and r.get('state') != 'rolled_back' for r in connected_records(root)):
         raise ValueError('A certificate was already created for this inward, so it cannot be removed here.')
     for pdf in scan_inventory(root, persist=False).get('entries', []):
         owner = pdf.get('managed_owner') or {}
-        if owner.get('source_kind') == 'workbook' and owner.get('plant') == plant and _key(owner.get('key')) == _key(sn):
+        if owner.get('source_kind') == 'workbook' and owner.get('plant') == plant and _key(owner.get('key')) == _key(sn) and connected_records(root, [owner]):
             raise ValueError('A certificate was already created for this inward, so it cannot be removed here.')
+    from hdd_workbook import same_linked_inward
+    updated, entry, batch = stage_removal(data, sn, body.get('sheet'), body.get('row'))
     for record in read_register(root)['records']:
         source = record.get('details', {}).get('destruction_source') or {}
-        if not source.get('record_id') and source.get('plant') == plant and _key(source.get('case_id')) == _key(sn):
+        if (not source.get('record_id') and source.get('plant') == plant and _key(source.get('case_id')) == _key(sn)
+                and same_linked_inward(batch, record['details'])):
             raise ValueError('This inward has a data destruction request, so it cannot be removed here.')
-    updated, entry, batch = stage_removal(data, sn, body.get('sheet'), body.get('row'))
     entry['plant'] = plant
     return updated, entry, batch
 

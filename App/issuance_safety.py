@@ -189,6 +189,20 @@ def audit_records(root):
     return records
 
 
+def connected_records(root, records=None, *, paths=None):
+    """Match SR numbers only within the connected plant file. Keep all CODs in audit_records."""
+    from workflow_support import load_settings, workbook_slots
+    if paths is None:
+        paths = workbook_slots(load_settings(root)['workbook_paths'])
+    if records is None:
+        records = audit_records(root)
+    if not any(paths):
+        return records
+    connected = {f'plant{i}': path for i, path in enumerate(paths, 1)}
+    return [row for row in records if row.get('source_kind') != 'workbook'
+            or not row.get('source_path') or Path(row['source_path']) == connected.get(row.get('plant'))]
+
+
 def manual_receipts(root, records, *, history=None):
     """Latest committed issuance for each selected local record and its owner."""
     owners = {row['id']: row['plant'] for row in records}
@@ -210,7 +224,13 @@ def latest_issuance(root, source_kind, plant, key):
                      and row.get('state') == 'complete' and str(row.get('key')) == str(key)
                      and (row.get('plant') is None or row.get('plant') == plant)), None)
     identity = lambda value: str(value).strip().casefold() if source_kind == 'workbook' else str(value)
-    return deepcopy(_receipt_snapshot(root)[1].get((source_kind, plant, identity(key))))
+    records, index = _receipt_snapshot(root)
+    latest = index.get((source_kind, plant, identity(key)))
+    if latest and source_kind == 'workbook' and not connected_records(root, [latest]):
+        candidates = [r for r in records if r.get('state') == 'complete' and r.get('source_kind') == source_kind
+                      and r.get('plant') == plant and identity(r.get('key')) == identity(key)]
+        latest = next(reversed(connected_records(root, candidates)), None)
+    return deepcopy(latest)
 
 
 def workbook_receipt_conflict(batch, receipt):

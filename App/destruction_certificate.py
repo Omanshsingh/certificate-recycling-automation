@@ -162,8 +162,10 @@ def _save_linked_request_locked(root, plant, source, link, data, *, needed):
     from certificate_core import parse_date
     from certificate_drafts import write_register, clean_details, _manual_record_issued, _save_draft_locked
 
+    from hdd_workbook import same_linked_inward
     current = next((record for record in data['records']
-                    if record['details'].get('destruction_source') == link), None)
+                    if record['details'].get('destruction_source') == link
+                    and same_linked_inward(source, record['details'])), None)
     if current:
         if current.get('destruction_requested', True) != needed:
             if not needed and _manual_record_issued(root, current):
@@ -178,7 +180,7 @@ def _save_linked_request_locked(root, plant, source, link, data, *, needed):
         'device_receipts': json.dumps([{'date': received.isoformat() if received else '', 'count': ''}])},
                    destruction_source=link, cod_no='', cod_date='', reference='', items=[])
     details.pop('certificate_weight', None)
-    return _save_draft_locked(root, plant, clean_details(details), data)
+    return _save_draft_locked(root, plant, clean_details(details), data, linked_source=source)
 
 
 def request_for_inward(root, plant, case_id, expected_revision=None, *, needed=True, confirmed=False, record_id=None):

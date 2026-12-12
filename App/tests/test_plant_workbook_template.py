@@ -202,6 +202,7 @@ class PlantWorkbookTemplateTests(unittest.TestCase):
                 self.assertTrue(result["client_added"])
                 self.assertEqual(result["client"], {
                     "plant": plant, "sn": "1", "supplier": f"New client {index}", "status": "ready",
+                    "certificate_scope": "recycling",
                 })
                 saved = read_batches(paths[index - 1])
                 self.assertEqual(len(saved), 1)

@@ -26,6 +26,8 @@ class ExcelSelectionTests(unittest.TestCase):
         self.assertEqual(result,(self.path.resolve(),'Inward Register',9))
         self.assertIn('StringComparison]::Ordinal',script)
         self.assertIn('$matchingRows.Count -eq 1',script)
+        self.assertIn("$mapping.ContainsKey('legacy_cod_source')",script)
+        self.assertIn("-ieq 'completedcod'){continue}",script)
         self.assertIn('$matchingRows -notcontains $preferredIndex',script)
         self.assertIn('$cause.HResult -in @(-2147418111,-2147417846,-2146777998)',script)
         self.assertIn('Start-Sleep -Milliseconds 350',script)

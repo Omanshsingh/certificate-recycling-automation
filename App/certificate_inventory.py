@@ -278,8 +278,14 @@ def scan_inventory(root, persist=False, *, force=False, _new_owner=None, _verifi
     origins = {record['pdf_sha256']: 'external' if record.get('external_upload') else 'app'
                for record in history if record.get('state') in {'complete', 'source_committed'} and record.get('pdf_sha256')}
     migrated = migrated_certificate_origins(root)
-    owners_by_digest = {record.get('pdf_sha256'):{'source_kind':record.get('source_kind'),
-                        'plant':record.get('plant'), 'key':str(record.get('key')), 'cod':str(record.get('cod'))}
+    def receipt_owner(record):
+        owner = {'source_kind':record.get('source_kind'), 'plant':record.get('plant'),
+                 'key':str(record.get('key')), 'cod':str(record.get('cod'))}
+        if record.get('source_kind') == 'workbook' and record.get('source_path'):
+            owner['source_path'] = record['source_path']
+        return owner
+
+    owners_by_digest = {record.get('pdf_sha256'):receipt_owner(record)
                         for record in history if record.get('state') == 'complete'
                         and record.get('pdf_sha256') and not record.get('external_replacement')
                         and not _assigned_upload_cod(record)}
@@ -290,8 +296,7 @@ def scan_inventory(root, persist=False, *, force=False, _new_owner=None, _verifi
     for record in history:
         if record.get('state') != 'complete' or not record.get('pdf_path') or not record.get('pdf_sha256'):
             continue
-        owner = {'source_kind':record.get('source_kind'), 'plant':record.get('plant'),
-                 'key':str(record.get('key')), 'cod':str(record.get('cod'))}
+        owner = receipt_owner(record)
         owners_by_path[str(record['pdf_path']).replace('\\', '/').casefold()] = (record['pdf_sha256'], owner)
     for entry in entries.values():
         path_owner = owners_by_path.get(entry['path'].replace('\\', '/').casefold())

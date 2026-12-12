@@ -15,8 +15,6 @@ from openpyxl.utils.cell import column_index_from_string, get_column_letter
 
 from app_paths import DATA_ROOT
 from certificate_core import batch_content, checked_recycling_status, norm, parse_date, read_batches, register_header, select_register, text
-from inward_serials import reserved_workbook_serials
-from certificate_drafts import read_register
 from plant_workbook_template import HEADERS, WIDTHS, plant_workbook_bytes
 from register_reader import load_workbook
 from register_rows import shift_register_rows
@@ -213,18 +211,6 @@ def prepare_legacy_register(source, root, plant="plant1"):
             pending = [block for block in pending if _block_signature(block) not in completed]
             if any("weight" not in block[1] for block in pending + skipped):
                 raise ValueError("Check the Plant 2 material weight headings.")
-        reserved = reserved_workbook_serials(root, plant)
-        for source_sheet, cols, _, row, _ in (*skipped, *pending):
-            serial = _identity(source_sheet.cell(row, cols["sn"]))
-            if re.fullmatch(r"[0-9]{1,12}", serial):
-                reserved.add(int(serial))
-        for record in read_register(root)["records"]:
-            link = record.get("details", {}).get("destruction_source") or {}
-            serial = text(link.get("case_id"))
-            if link.get("plant") == plant and re.fullmatch(r"[0-9]{1,12}", serial):
-                reserved.add(int(serial))
-        next_sn = max(reserved, default=0) + 1
-
         def date_key(block):
             source_sheet, cols, _, first, _ = block
             received = parse_date(source_sheet.cell(first, cols["inward_date"]).value)
@@ -232,13 +218,14 @@ def prepare_legacy_register(source, root, plant="plant1"):
 
         destination = _write_excel_history(sheet, history, 2, template_styles)
         first_working = destination
-        for block in sorted(pending + skipped, key=date_key):
+        # Source SN preserves the old MIS number. Only working inwards take a
+        # place in this plant's new sequence, one per material group.
+        for next_sn, block in enumerate(sorted(pending + skipped, key=date_key), 1):
             source_sheet, _, _, first, _ = block
             following = _write_block(sheet, block, destination, template_styles,
                                      material_totals=plant == "plant2")
             status_cell = sheet.cell(destination, 20)
             sheet.cell(destination, 1, str(next_sn))
-            next_sn += 1
             status_cell.value = "N/A" if source_sheet.title == TABS[1] else None
             for position in range(destination, following):
                 cod, cod_date = sheet.cell(position, 18), sheet.cell(position, 19)

@@ -44,7 +44,21 @@ def hdd_repair_matches_inward(batch, details):
 def linked_hdd_matches_workbook(batch, details):
     """Check whether a local link actually belongs to the connected register."""
     tracked = cod_identity(batch.get('hdd_cod_no'))
+    if (not tracked and 'legacy_cod_source' in batch.get('column_mapping', {})
+            and not (text(batch.get('form6')) and text(details.get('form6')))):
+        # New HDD requests have no reference. An old plant/SR alone is not
+        # enough to move them to a client in a replacement register.
+        received = parse_date(details.get('inward_date'))
+        return bool(received and received == parse_date(batch.get('inward_date'))
+                    and text(details.get('supplier'))
+                    and text(details['supplier']).casefold() == text(batch.get('supplier')).casefold())
     return bool(tracked and tracked == cod_identity(details.get('cod_no'))) or hdd_repair_matches_inward(batch, details)
+
+
+def same_linked_inward(source, details):
+    """Consolidated registers restart at one, so a previous MIS can reuse the same SR."""
+    return ('legacy_cod_source' not in source.get('column_mapping', {})
+            or linked_hdd_matches_workbook(source, details))
 
 
 def records_linked_to_workbook(records, plant, batches):

@@ -19,9 +19,9 @@ from certificate_core import read_batches, status_value
 from certificate_drafts import read_register, register_path
 from certificate_inventory import scan_inventory
 from inward_removal import stage_removal
-from issuance_safety import audit_records, file_digest, digest_bytes, _replace_snapshot, _write_bytes, workbook_receipt_conflict
+from issuance_safety import connected_records, file_digest, digest_bytes, _replace_snapshot, _write_bytes, workbook_receipt_conflict
 from workbook_store import WorkbookSession, WorkbookSnapshot
-from workflow_support import load_settings, run_lock, save_json
+from workflow_support import load_settings, run_lock, save_json, workbook_slots
 from workspace_review import require_revision, review_token, workspace_revision
 
 
@@ -67,12 +67,13 @@ def deletion_choices(root):
     rows, warnings, snapshots = [], [], {}
     with run_lock(root):
         paths = load_settings(root)['workbook_paths']
-        receipts = audit_records(root)
+        receipts = connected_records(root)
         inventory = scan_inventory(root, persist=False)
         issued = {(row.get('source_kind'), row.get('plant'), str(row.get('key', '')).strip().casefold())
                   for row in receipts if row.get('state') != 'rolled_back'}
+        owners = [pdf['managed_owner'] for pdf in inventory.get('entries', []) if pdf.get('managed_owner')]
         issued.update((owner.get('source_kind'), owner.get('plant'), str(owner.get('key', '')).strip().casefold())
-                      for pdf in inventory.get('entries', []) if (owner := pdf.get('managed_owner')))
+                      for owner in connected_records(root, owners))
         records = read_register(root)['records']
         def is_issued(details, status, identity):
             return (identity in issued
@@ -226,7 +227,10 @@ def _prepare(root, body, sessions):
                 choice['plant'] = record['plant']
     originals = deepcopy(registry)
     inventory = scan_inventory(root, persist=False)
-    receipts = audit_records(root)
+    receipts = connected_records(root)
+    slots = workbook_slots(settings['workbook_paths'])
+    inventory['entries'] = [pdf for pdf in inventory.get('entries', [])
+                            if not pdf.get('managed_owner') or connected_records(root, [pdf['managed_owner']], paths=slots)]
     entries, sources = [], {}
     identities = set(map(_key, selected))
     manual_ids = {choice['record_id'] for choice in selected if choice['source_kind'] == 'manual'}
@@ -248,6 +252,10 @@ def _prepare(root, body, sessions):
             if len(matches) != 1:
                 raise ValueError('An SN is missing or repeated. Check Excel and search again.')
             source = matches[0]
+            from hdd_workbook import same_linked_inward
+            linked = [record for record in linked
+                      if record['details']['destruction_source'] != {'plant':plant, 'case_id':source['case_id']}
+                      or same_linked_inward(source, record['details'])]
             original_match = next((row for row in read_batches(BytesIO(session.data))
                                    if str(row['case_id']).strip().casefold() == choice['sn'].strip().casefold()), None)
             if not original_match or (original_match['source_sheet'], original_match['source_row']) != (choice['sheet'], choice['row']):

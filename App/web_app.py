@@ -236,7 +236,7 @@ def merge_workbook_report(expected_revision, report, *, preserve_unmentioned=Fal
     state['rows'] = merged
     for key in ('refresh_pending', 'recovery_note'):
         state.pop(key, None)
-    for key in ('scan_complete', 'workbook_sources', 'observed_sources', 'certificate_inventory', 'numbering', 'created', 'review',
+    for key in ('scan_complete', 'workbook_sources', 'plant_serials_checked', 'observed_sources', 'certificate_inventory', 'numbering', 'created', 'review',
                 'completed_at', 'as_of', 'run_id', 'maintenance_notes', 'setup_warning', 'refresh_pending',
                 'recovery_note'):
         if key in report:
@@ -483,7 +483,7 @@ def configured_paths(settings=None, allow_unavailable=False):
 def workbook_report_matches(state, slots):
     """A plant number or filename alone cannot identify a previously checked file."""
     sources = state.get('workbook_sources')
-    if not sources:
+    if not sources or not state.get('plant_serials_checked'):
         return False
     try:
         return sources == {f'plant{i}': [str(path), fingerprint(path)[0]]
@@ -1552,7 +1552,8 @@ def _linked_hdd_statuses(plant, sn, records=None, source=None):
 
 
 def visible_hdd_links(plant, batches, records):
-    if workbook_only_mode(load_settings(ROOT)):
+    if (workbook_only_mode(load_settings(ROOT))
+            or any('legacy_cod_source' in row.get('column_mapping', {}) for row in batches)):
         from hdd_workbook import records_linked_to_workbook
         return records_linked_to_workbook(records, plant, batches)
     return records

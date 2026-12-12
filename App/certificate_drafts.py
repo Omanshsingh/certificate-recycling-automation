@@ -169,7 +169,7 @@ def save_draft(root, plant, details, record_id=None, expected_revision=None):
         return _save_draft_locked(root, plant, details, read_register(root), record_id)
 
 
-def _save_draft_locked(root, plant, details, data, record_id=None):
+def _save_draft_locked(root, plant, details, data, record_id=None, *, linked_source=None):
     if supplier_is_always_not_applicable(details.get("supplier")):
         raise ValueError("Reverse E-Commerce Pvt. Ltd. (Book My Junk) is always N/A and does not need a certificate.")
     existing = _record(data, record_id)
@@ -180,8 +180,10 @@ def _save_draft_locked(root, plant, details, data, record_id=None):
         from identifier_rules import require_unique, workspace_batches
         require_unique(details, plant, 'manual', record_id, workspace_batches(root), data['records'])
     if not existing and details.get('destruction_source'):
+        from hdd_workbook import same_linked_inward
         linked = next((record for record in data['records']
-                       if record['details'].get('destruction_source') == details['destruction_source']), None)
+                       if record['details'].get('destruction_source') == details['destruction_source']
+                       and same_linked_inward(linked_source or {}, record['details'])), None)
         if linked:
             return linked['id']
     if existing:

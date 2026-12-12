@@ -52,7 +52,7 @@ class RegisterLayoutTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), original)
         batches = read_batches(BytesIO(prepared))
         self.assertEqual([(row['case_id'], row['issued'], row['reference']) for row in batches],
-                         [('4', 'N/A', ''), ('5', 'Ready', '2026040013')])
+                         [('1', 'N/A', ''), ('2', 'Ready', '2026040013')])
         self.assertEqual(batches.archived_rows, [2, 3])
         with closing(load_workbook(BytesIO(prepared))) as output:
             self.assertEqual(output.sheetnames, ['Plant 1'])
@@ -95,7 +95,7 @@ class RegisterLayoutTests(unittest.TestCase):
         prepared = prepare_legacy_register(source, self.root, "plant2")
         self.assertEqual(source.read_bytes(), original)
         batches = read_batches(BytesIO(prepared))
-        self.assertEqual([row["case_id"] for row in batches], ["4", "5", "6"])
+        self.assertEqual([row["case_id"] for row in batches], ["1", "2", "3"])
         self.assertEqual([row["issued"] for row in batches], ["N/A", "Alert", "Alert"])
         self.assertEqual(batches.archived_rows, [2, 3])
         with closing(load_workbook(BytesIO(prepared))) as output:
@@ -161,6 +161,44 @@ class RegisterLayoutTests(unittest.TestCase):
             self.assertEqual(reopened.active['M2'].value, '=SUM(F2:F3)')
             self.assertEqual(reopened.active['M5'].value, '=SUM(F5:F5)')
             self.assertEqual(reopened.active['E3'].value, 'PC accessories')
+
+    def test_refresh_restarts_each_consolidated_plant_at_one_and_preserves_archive(self):
+        from workflow_support import save_json
+        from issuance_safety import latest_issuance
+        paths = [self.root / f'Plant {i}.xlsx' for i in (1, 2)]
+        save_json(self.root / 'settings.local.json', {'workbook_paths':list(map(str, paths))})
+        save_json(self.root / 'Data/Issuance History/old.json',
+                  dict(version=1, id='old', source_kind='workbook', source_path=str(self.root / 'Old.xlsx'),
+                       plant='plant1', key='1', cod='0088', state='complete'))
+        for plant, path in enumerate(paths, 1):
+            with closing(Workbook()) as book:
+                sheet = book.active
+                sheet.append(['SN', 'Inward Date', 'Supplier Name', 'Location', 'Item', 'Weight (KG)',
+                              'Form 6 No', 'Reference Number', 'Legacy COD Source', 'Certificate Issued', 'Source SN'])
+                sheet.append([1, '01.04.2026', 'Archived', 'Pune', 'PC', 3,
+                              None, None, 'Completed COD', 'Archived Completed', '001'])
+                sheet.append([236, '04.04.2026', 'Later', 'Pune', 'PC', 3,
+                              f'F-{plant}', 'REF', 'Pending COD', 'Ready', '83'])
+                sheet.append([None, None, None, None, 'Cable', 2])
+                sheet.append([237 if plant == 1 else 'MIS-138', '03.04.2026', 'Earlier', 'Pune', 'PC', 2,
+                              None, None, 'COD never to be shared', 'N/A', '101'])
+                book.save(path)
+        for _ in range(2):
+            report = {}
+            run(paths, self.root, check_only=True, progress=None, report_sink=report)
+            self.assertTrue(report['scan_complete'])
+            self.assertFalse(any(r.get('record_identity_conflict') for r in report['rows']))
+            self.assertEqual([(r['plant'],r['sn'],r['supplier']) for r in report['rows']],
+                [(plant, sn, supplier) for plant in ('plant1','plant2')
+                 for sn, supplier in [('1','Earlier'),('2','Later')]])
+            for path in paths:
+                with closing(load_workbook(path)) as book:
+                    sheet = book.active
+                    self.assertEqual([sheet[f'A{i}'].value for i in range(2, 6)], [1, '1', '2', None])
+                    source_col = next(cell.column for cell in sheet[1] if cell.value == 'Source SN')
+                    self.assertEqual([sheet.cell(i, source_col).value for i in range(2, 5)], ['001', '101', '83'])
+                    self.assertEqual(sheet['E5'].value, 'Cable')
+        self.assertIsNone(latest_issuance(self.root, 'workbook', 'plant1', '1'))
 
     def test_legacy_mis_refresh_leaves_original_historical_sheets_untouched(self):
         from datetime import date

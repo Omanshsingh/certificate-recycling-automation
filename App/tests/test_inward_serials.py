@@ -191,7 +191,10 @@ class InwardSerialTests(unittest.TestCase):
         with patch.object(web_app, 'WORKSPACE_STATE_CACHE', (expected, result['state'])):
             completion_state = web_app.complete_workbook_record({'plant':'plant1','sn':'6','expected_revision':expected})
         after = {row['case_id']:row for row in read_batches(self.paths[0])}
-        self.assertEqual(after['6']['issued'], 'Generated')
+        # The shared status still reflects the incomplete HDD request.
+        self.assertEqual(after['6']['issued'], 'Alert')
+        self.assertTrue(after['6']['recycling_completed'])
+        self.assertEqual(after['6']['cod_no'], original['5']['cod_no'])
         self.assertTrue(next(row for row in completion_state['rows']
                              if row.get('plant') == 'plant1' and row.get('sn') == '6')
                         ['recycling_completed_pending_hdd'])

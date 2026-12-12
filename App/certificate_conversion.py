@@ -9,7 +9,7 @@ def prepare_local_certificate(root, plant, source, details, cod, issued_date, de
                               *, hdd_needed=None, warnings=()):
     from certificate_drafts import _manual_record_issued, clean_details, read_register, register_path
     from certificate_core import parse_date
-    from issuance_safety import audit_records
+    from issuance_safety import connected_records
     path = register_path(root)
     before = path.read_bytes() if path.is_file() else None
     data = read_register(root)
@@ -27,7 +27,9 @@ def prepare_local_certificate(root, plant, source, details, cod, issued_date, de
     data['records'].append(record)
     old_link = {'plant': plant, 'case_id': str(source['case_id'])}
     new_link = dict(old_link, record_id=identifier)
-    linked = [entry for entry in data['records'] if entry['details'].get('destruction_source') == old_link]
+    from hdd_workbook import same_linked_inward
+    linked = [entry for entry in data['records'] if entry['details'].get('destruction_source') == old_link
+              and same_linked_inward(source, entry['details'])]
     for entry in linked:
         if hdd_needed is False and entry.get('destruction_requested', True) and _manual_record_issued(root, entry):
             raise ValueError('This Data Destruction certificate has been issued. Keep its request when saving this inward.')
@@ -41,7 +43,7 @@ def prepare_local_certificate(root, plant, source, details, cod, issued_date, de
                 'device_receipts': json.dumps([{'date': received.isoformat() if received else '', 'count': ''}])}))
         data['records'].append({'id': uuid.uuid4().hex, 'plant': plant, 'details': hdd,
             'status': 'ready', 'created_at': stamp, 'updated_at': stamp, 'destruction_requested': True})
-    receipt_ids = [entry['id'] for entry in audit_records(root) if entry.get('state') == 'complete'
+    receipt_ids = [entry['id'] for entry in connected_records(root) if entry.get('state') == 'complete'
         and entry.get('source_kind') == 'workbook' and entry.get('plant') == plant
         and str(entry.get('key')).strip().casefold() == str(source['case_id']).strip().casefold()]
     from manual_ownership import normalize_records
