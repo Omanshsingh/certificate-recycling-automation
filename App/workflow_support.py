@@ -148,6 +148,7 @@ class Report:
         self.output.mkdir(parents=True, exist_ok=True)
         self.run_id = uuid.uuid4().hex
         self.observed_sources = []
+        self.workbook_sources = {}
         self.scan_complete = False
         self.pending_recovery = ''
         self.rows = []
@@ -284,6 +285,7 @@ class Report:
             "as_of": self.as_of.isoformat(),
             "mode": self.mode,
             "observed_sources": self.observed_sources,
+            "workbook_sources": self.workbook_sources,
             "scan_complete": self.scan_complete,
             "created": self.created,
             "review": needs_review,

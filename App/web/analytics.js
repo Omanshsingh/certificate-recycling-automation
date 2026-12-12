@@ -225,5 +225,11 @@
     window.addEventListener('blur',()=>hideTooltip());
     document.addEventListener('pointerdown',event=>{ if(tooltipOwner && !tooltipOwner.contains(event.target)) hideTooltip(); });
   });
-  window.CertificateAnalytics={load};
+  function reset() {
+    ++request; controller?.abort(); current=null; hideTooltip();
+    $('analytics-content').hidden=true;
+    $('analytics-message').hidden=false;
+    $('analytics-message').replaceChildren(node('span','','Checking the connected Excel files…'));
+  }
+  window.CertificateAnalytics={load,reset};
 })();

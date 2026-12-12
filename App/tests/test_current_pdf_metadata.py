@@ -46,7 +46,7 @@ class CurrentPdfMetadataTests(unittest.TestCase):
         return path
 
     def workbook_row(self, *, status='generated', cod='0001', sn='CLIENT', **extra):
-        return dict(source_kind='workbook', plant='plant1', sn=sn,
+        return dict(source_kind='workbook', plant='plant1', sn=sn, file=str(self.root / 'plant1.xlsx'),
                     certificate_status=status, certificate_no=cod,
                     certificate_date='2026-09-18', supplier='Renamed company', **extra)
 
@@ -73,6 +73,8 @@ class CurrentPdfMetadataTests(unittest.TestCase):
         value = dict(version=1, id=identifier, state=state, source_kind=source_kind,
                      plant=plant, key=key, cod=cod, started_at=f'2026-09-{order:02}T10:00:00Z',
                      pdf_path=path.relative_to(self.root).as_posix(), pdf_sha256=file_digest(path))
+        if source_kind == 'workbook':
+            value['source_path'] = str(self.root / f'{plant}.xlsx')
         save_json(self.root / 'Data' / 'Issuance History' / f'{identifier}.json', value)
         return value
 

@@ -93,6 +93,7 @@ class MissingCertificateRecoveryTests(unittest.TestCase):
     def cache_issued_row(self, status, cod=COD):
         save_json(self.results, {
             "rows": [{"source_kind": "workbook", "plant": "plant1", "sn": "RECOVER",
+                      "file": str(self.paths[0]),
                       "certificate_status": status.casefold(), "outcome": status.casefold(),
                       "certificate_no": cod, "certificate_date": RECORDED_DATE.isoformat(),
                       "detail": f"COD {cod} was marked {status} in the previous check.", "warnings": []}],

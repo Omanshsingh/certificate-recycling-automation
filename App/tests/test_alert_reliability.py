@@ -72,7 +72,7 @@ class AlertReliabilityTests(unittest.TestCase):
                 patch.object(web_app, 'LINKED_STATUS_STAMPS', {}), \
                 patch.object(web_app, 'configured_paths', return_value=[]), \
                 patch.object(web_app, 'load_settings', return_value={'workbook_paths': ['a', 'b']}), \
-                patch.object(web_app, 'latest_result', return_value={'rows': [], 'scan_complete': True}), \
+                patch.object(web_app, 'checked_display_report', return_value={'rows': [], 'scan_complete': True}), \
                 patch.object(web_app, 'refresh', return_value={'rows': []}) as refresh:
             day.today.return_value = date(2026, 10, 25)
             stamp = web_app.workbook_check_stamp([])

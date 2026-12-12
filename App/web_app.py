@@ -39,7 +39,7 @@ from pypdf import PdfReader
 from openpyxl.utils.exceptions import InvalidFileException
 from certificate_inventory import scan_inventory, safe_certificate_path, ensure_certificate_folders, identity as cod_identity
 from workflow_support import run_lock
-from file_fingerprints import file_signature
+from file_fingerprints import file_signature, fingerprint
 from issuance_safety import (recover_issuances, valid_pdf, file_digest, digest_bytes, latest_issuance,
                              audit_records, workbook_receipt_conflict, current_pdf_is_healthy,
                              manual_receipts)
@@ -236,7 +236,7 @@ def merge_workbook_report(expected_revision, report, *, preserve_unmentioned=Fal
     state['rows'] = merged
     for key in ('refresh_pending', 'recovery_note'):
         state.pop(key, None)
-    for key in ('scan_complete', 'certificate_inventory', 'numbering', 'created', 'review',
+    for key in ('scan_complete', 'workbook_sources', 'observed_sources', 'certificate_inventory', 'numbering', 'created', 'review',
                 'completed_at', 'as_of', 'run_id', 'maintenance_notes', 'setup_warning', 'refresh_pending',
                 'recovery_note'):
         if key in report:
@@ -444,7 +444,7 @@ def check_workbook_changes():
         stamp = workbook_check_stamp(paths)
         if (WORKBOOK_CHECK_STAMPS.get(str(ROOT)) == stamp
                 and LINKED_STATUS_STAMPS.get(str(ROOT)) == stamp
-                and reusable_workbook_report(latest_result())):
+                and reusable_workbook_report(checked_display_report(paths))):
             return {'changed': False}
     except (OSError, ValueError):
         WORKBOOK_CHECK_STAMPS.pop(str(ROOT), None)
@@ -460,7 +460,7 @@ def check_workbook_changes():
                 and refreshed_stamp == stamp
                 and WORKBOOK_CHECK_STAMPS.get(root_key) == refreshed_stamp
                 and LINKED_STATUS_STAMPS.get(root_key) == refreshed_stamp
-                and reusable_workbook_report(latest_result())):
+                and reusable_workbook_report(checked_display_report(paths))):
             return {'changed': False}
     except (OSError, ValueError, TypeError):
         pass
@@ -480,30 +480,83 @@ def configured_paths(settings=None, allow_unavailable=False):
     return paths
 
 
+def workbook_report_matches(state, slots):
+    """A plant number or filename alone cannot identify a previously checked file."""
+    sources = state.get('workbook_sources')
+    if not sources:
+        return False
+    try:
+        return sources == {f'plant{i}': [str(path), fingerprint(path)[0]]
+                           for i, path in enumerate(slots, 1) if path is not None}
+    except (OSError, ValueError):
+        return False
+
+
+def waiting_for_workbooks():
+    return {'rows': [], 'created': 0, 'review': 0, 'scan_complete': False,
+            'awaiting_workbooks': True, 'certificate_inventory': {'entries': [], 'warnings': []}}
+
+
 def workbook_display_scope(state, slots):
     connected = {f'plant{index}': path for index, path in enumerate(slots, 1) if path is not None}
-    state = dict(state, rows=[row for row in state['rows'] if not row.get('historical_archive')])
-    if not workbook_only_mode(load_settings(ROOT), slots):
-        return state
-    rows = [row for row in state['rows'] if row.get('source_kind') != 'manual'
-            and row.get('plant') in connected and row.get('file')
-            and Path(row['file']).resolve() == connected[row['plant']]]
+    only = workbook_only_mode(load_settings(ROOT), slots)
+    resolved = {}
+
+    def visible(row):
+        if row.get('historical_archive'):
+            return False
+        if row.get('source_kind') == 'manual':
+            return not only
+        if row.get('source_kind') == 'system' and not row.get('file'):
+            return True
+        source = row.get('file')
+        if not source or row.get('plant') not in connected:
+            return False
+        if source not in resolved:
+            resolved[source] = Path(source).resolve()
+        return resolved[source] == connected[row['plant']]
+
+    rows = [row for row in state['rows'] if visible(row)]
     scoped = dict(state, rows=rows)
+    if len(rows) != len(state['rows']):
+        scoped['review'] = sum(row.get('outcome') == 'needs_review' for row in rows)
+        if any(row.get('source_kind') == 'workbook' and not row.get('historical_archive')
+               and not visible(row) for row in state['rows']):
+            scoped['scan_complete'] = False
     if isinstance(state.get('certificate_inventory'), dict):
         inventory = state['certificate_inventory']
-        linked_pdfs = {row['pdf_relative_path'].casefold() for row in rows if row.get('pdf_relative_path')}
-        scoped['certificate_inventory'] = dict(
-            inventory, entries=[entry for entry in inventory.get('entries', ())
-                                if entry['path'].casefold() in linked_pdfs], warnings=[])
+        linked_pdfs = {row['pdf_relative_path'].replace('\\', '/').casefold()
+                       for row in rows if row.get('pdf_relative_path') and row.get('certificate_no')}
+
+        def visible_pdf(entry):
+            if not only and (entry.get('managed_owner') or {}).get('source_kind') != 'workbook':
+                return True
+            relative = entry['path'].replace('\\', '/').casefold().removeprefix('certificates/')
+            return relative in linked_pdfs
+
+        entries = [entry for entry in inventory.get('entries', ()) if visible_pdf(entry)]
+        scoped['certificate_inventory'] = dict(inventory, entries=entries,
+            warnings=[] if only or len(entries) != len(inventory.get('entries', ())) else inventory.get('warnings', []))
     return scoped
 
 
-def workbook_history_scope(history, slots):
-    connected = [path for path in slots if path is not None]
-    if not workbook_only_mode(load_settings(ROOT), slots):
-        return history
-    return [entry for entry in history if entry.get('source_kind') == 'workbook'
-            and entry.get('source_path') and Path(entry['source_path']).resolve() in connected]
+def workbook_history_scope(history, slots, rows=None):
+    only = workbook_only_mode(load_settings(ROOT), slots)
+    connected = {f'plant{i}': path for i, path in enumerate(slots, 1) if path is not None}
+    active = {(r.get('plant'), str(r.get('sn')).strip().casefold()): r for r in rows or ()
+              if r.get('source_kind') == 'workbook' and not r.get('historical_archive')}
+
+    def visible(entry):
+        if entry.get('source_kind') != 'workbook':
+            return not only
+        plant = entry.get('plant')
+        if not entry.get('source_path') or Path(entry['source_path']).resolve() != connected.get(plant):
+            return False
+        if rows is None:
+            return True
+        row = active.get((plant, str(entry.get('key')).strip().casefold()))
+        return bool(row and not workbook_receipt_conflict(row, entry))
+    return [entry for entry in history if visible(entry)]
 
 
 class ClientAddRequestEnded(ValueError):
@@ -681,10 +734,18 @@ def latest_result():
     return value
 
 
+def checked_display_report(slots):
+    report = latest_result()
+    if not workbook_report_matches(report, slots):
+        return waiting_for_workbooks()
+    return workbook_display_scope(report, slots)
+
+
 def startup_state_snapshot():
-    """Return the last usable queue immediately while a fresh Excel check runs."""
+    """Only show saved rows when both the plant assignments and file contents match."""
     settings = load_settings(ROOT)
-    if not all(value.strip() for value in settings['workbook_paths']):
+    slots = workbook_slots(settings['workbook_paths'])
+    if not any(slots):
         return None
     revision = None
     if WORKSPACE_STATE_CACHE is not None:
@@ -698,23 +759,21 @@ def startup_state_snapshot():
             state = None
     else:
         state = None
-    if state is None:
+    if state is None or not workbook_report_matches(state, slots):
+        revision = None
         try:
-            state = latest_result()
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            return None
-    if not isinstance(state, dict) or not isinstance(state.get('rows'), list):
-        return None
+            state = checked_display_report(slots)
+        except (OSError, ValueError, TypeError):
+            state = waiting_for_workbooks()
+    if state.get('awaiting_workbooks'):
+        WORKBOOK_CHECK_STAMPS.pop(str(ROOT), None)
 
-    # This may be an older snapshot if Excel changed while the dashboard was
-    # closed. Keep it visible while the background check gets the live rows.
     state['startup_snapshot'] = True
     state['startup_scan_complete'] = state.get('scan_complete') is True
     state['scan_complete'] = False
     if isinstance(revision, str):
         state['workspace_revision'] = revision
-    # A disk report has no content revision proving the workbook is still
-    # unchanged, so it is safe to browse but not to issue from that copy.
+    # A verified disk report still needs a full workspace revision for issuance.
     return {
         'state': state,
         'settings': {
@@ -769,7 +828,8 @@ def refresh(paths=None, *, force=False):
             timings['linked_completion_reconciliation'] = time.perf_counter() - reconcile_started
         if (not force and WORKBOOK_CHECK_STAMPS.get(str(ROOT)) == stamp and RESULTS_PATH.is_file()):
             previous = latest_result()
-            if reusable_workbook_report(previous) and isinstance(previous.get('certificate_inventory'), dict):
+            if (reusable_workbook_report(previous) and workbook_report_matches(previous, paths)
+                    and isinstance(previous.get('certificate_inventory'), dict)):
                 state = workspace_state(recheck_obsolete=False, inventory=previous['certificate_inventory'])
                 state['already_up_to_date'] = True
                 return state
@@ -845,12 +905,11 @@ def workspace_state(recheck_obsolete=True, inventory=None):
     if canonicalized and not refresh_pending:
         save_json(RESULTS_PATH, report)
     inventory = inventory if isinstance(inventory, dict) else scan_inventory(ROOT)
-    history = audit_records(ROOT)
+    report = workbook_display_scope(report, slots)
     workbook_rows = [row for row in report['rows'] if row.get('source_kind') != 'manual']
-    if workbook_only:
-        workbook_rows = workbook_display_scope({'rows': workbook_rows}, slots)['rows']
-        report['scan_complete'] = report.get('scan_complete') is True and set(
-            report.get('observed_sources', ())) == set(connected)
+    history = workbook_history_scope(audit_records(ROOT), slots, workbook_rows)
+    report['scan_complete'] = report.get('scan_complete') is True and set(
+        report.get('observed_sources', ())) == set(connected)
     local_rows = [] if workbook_only else manual_rows(ROOT, history=history)
     rows = current_pdf_rows(workbook_rows + local_rows, inventory=inventory, history=history)
     if recheck_obsolete and not refresh_pending:
@@ -2575,10 +2634,11 @@ class Handler(BaseHTTPRequestHandler):
                     slots = workbook_slots(load_settings(ROOT)['workbook_paths'])
                     value['state'] = workbook_display_scope(state, slots)
                 except (OSError, ValueError):
-                    pass
+                    value['state'] = waiting_for_workbooks()
             # Reads can fail while Excel is open; do not misreport an already
             # committed certificate as a failure just to obtain a UI snapshot.
-            if value.get('changed') is not False:
+            startup = isinstance(state, dict) and state.get('startup_snapshot')
+            if value.get('changed') is not False and not startup:
                 try:
                     revision = value.get('workspace_revision') if value.get('requires_confirmation') else workspace_revision(ROOT)
                     value['workspace_revision'] = revision
@@ -2689,9 +2749,12 @@ class Handler(BaseHTTPRequestHandler):
                 cached = WORKSPACE_STATE_CACHE
                 if result.get('changed') is False and known_revision is not None and cached:
                     revision, state = cached
-                    if revision and reusable_workbook_report(state) and (
+                    if revision and reusable_workbook_report(state) and workbook_report_matches(
+                            state, workbook_slots(load_settings(ROOT)['workbook_paths'])) and (
                             known_revision != revision or known_report != (state.get('run_id') or '-')):
                         result.update(state=state, workspace_revision=revision)
+                if 'state' in result:
+                    result['workbook_paths'] = load_settings(ROOT)['workbook_paths']
                 self.send_json(result)
             except Exception as exc:
                 self.send_error_json(exc, 500)
@@ -2724,7 +2787,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/api/history':
             try:
-                history = workbook_history_scope(audit_records(ROOT), workbook_slots(load_settings(ROOT)['workbook_paths']))
+                slots = workbook_slots(load_settings(ROOT)['workbook_paths'])
+                history = workbook_history_scope(audit_records(ROOT), slots, checked_display_report(slots)['rows'])
                 self.send_json({'history': history[-50:], 'changed': False})
             except (OSError, ValueError) as exc:
                 self.send_error_json(exc)
@@ -2733,19 +2797,17 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 from certificate_analytics import build_analytics
                 query = parse_qs(urlsplit(self.path).query)
-                report = latest_result()
                 from analytics_pdf import folder_events
                 slots = workbook_slots(load_settings(ROOT)['workbook_paths'])
+                report = checked_display_report(slots)
                 inventory = scan_inventory(ROOT)
-                history = workbook_history_scope(audit_records(ROOT), slots)
-                if workbook_only_mode(load_settings(ROOT), slots):
-                    scoped = workbook_display_scope(report, slots)
-                    rows = current_pdf_rows(scoped['rows'], inventory=inventory, history=history)
-                    inventory = workbook_display_scope({'rows': rows, 'certificate_inventory': inventory},
-                                                       slots)['certificate_inventory']
-                else:
-                    rows = project_linked_hdd_companies(
-                        [row for row in report.get('rows', []) if row.get('source_kind') != 'manual'] + manual_rows(ROOT))
+                history = workbook_history_scope(audit_records(ROOT), slots, report['rows'])
+                rows = [row for row in report['rows'] if row.get('source_kind') != 'manual']
+                if not workbook_only_mode(load_settings(ROOT), slots):
+                    rows += manual_rows(ROOT)
+                rows = project_linked_hdd_companies(current_pdf_rows(rows, inventory=inventory, history=history))
+                inventory = workbook_display_scope({'rows': rows, 'certificate_inventory': inventory},
+                                                   slots)['certificate_inventory']
                 # Also read PDFs saved outside the app, including standalone HDDs.
                 # Keep this endpoint read-only; it must never allocate a number.
                 known = [row.get('certificate_no') for row in rows
@@ -2876,6 +2938,7 @@ class Handler(BaseHTTPRequestHandler):
     def _do_post(self):
         global SERVER
         global STOPPING
+        global WORKSPACE_STATE_CACHE
         parsed = urlsplit(self.path)
         if not self._same_origin():
             self.send_error_json("This local app only accepts requests from its own page.", 403)
@@ -3203,6 +3266,10 @@ class Handler(BaseHTTPRequestHandler):
                         else:
                             settings['next_cod'] = starting_cod_sequence(raw_cod)
                     save_json(ROOT / "settings.local.json", settings)
+                    if resolved != previous:
+                        WORKSPACE_STATE_CACHE = None
+                        LINKED_STATUS_STAMPS.pop(str(ROOT), None)
+                        PREVIEW_CACHE.clear()
                     WORKBOOK_CHECK_STAMPS.pop(str(ROOT), None)
                 message = "Settings saved."
                 reminder_feedback = {}

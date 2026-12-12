@@ -1110,7 +1110,8 @@ function setState(state, {preserveSettings = true} = {}) {
   }
   render();
   renderFolderInventory();
-  if (app.workspaceView === 'analytics' && !app.loadingWorkspace) window.CertificateAnalytics?.load();
+  if (app.state.awaiting_workbooks) window.CertificateAnalytics?.reset?.();
+  else if (app.workspaceView === 'analytics' && !app.loadingWorkspace) window.CertificateAnalytics?.load();
 }
 
 function certificateFileName(entry) {
@@ -2523,7 +2524,10 @@ function render() {
   app.page = page.page;
   const tbody = $('#queue-body');
   tbody.replaceChildren();
-  if (!filtered.length) {
+  if (!filtered.length && app.state.awaiting_workbooks) {
+    const tr = element('tr'), td = element('td', 'empty-state', 'Checking the connected Excel files…');
+    td.colSpan = 6; tr.append(td); tbody.append(tr);
+  } else if (!filtered.length) {
     const tr = element('tr');
     const td = element('td'); td.colSpan = 6;
     const empty = element('div', 'empty-state');
@@ -2588,7 +2592,10 @@ function renderWorkbookIssues() {
   const messages = (app.state.workbook_issues || []).map(row => row.detail || '').filter(Boolean);
   if (app.state.setup_warning) messages.push(app.state.setup_warning);
   if (app.workbookSyncError) messages.push(app.workbookSyncError);
-  if (startupSnapshot && !messages.length) messages.push('Checking the latest Excel rows. Your saved list is available in the meantime.');
+  if (app.state.awaiting_workbooks) {
+    if (issueHelp) issueHelp.textContent = 'The company list will appear when the connected files have been checked.';
+    if (!messages.length) messages.push('Reading the current Excel files…');
+  } else if (startupSnapshot && !messages.length) messages.push('Checking the latest Excel rows. Your saved list is available in the meantime.');
   else if (app.state.scan_complete === false && !app.state.workbooks_disconnected && !messages.length) messages.push('Check the connected workbook paths in Settings, then refresh.');
   const unique = [...new Set(messages)];
   $('#workbook-issues').hidden = unique.length === 0;
@@ -2613,6 +2620,7 @@ async function refreshState() {
   setBusy(true, 'Checking plant workbooks…', 'Reading rows and rebuilding your certificate queue.');
   try {
     const response = await api('/api/check', {});
+    app.settings = response.settings || app.settings;
     app.workbookSyncError = '';
     setState(response.state);
     if (response.state?.workbooks_disconnected) toast('No Excel files connected.');
@@ -2675,7 +2683,10 @@ async function syncWorkbookChanges({requested = false} = {}) {
     }
     const hadError = Boolean(app.workbookSyncError);
     app.workbookSyncError = '';
-    if (response.state) setState(response.state);
+    if (response.state) {
+      if (response.workbook_paths) app.settings.workbook_paths = response.workbook_paths;
+      setState(response.state);
+    }
     else if (response.changed === false && app.state.startup_snapshot && app.workspaceRevision) {
       app.state.scan_complete = app.state.startup_scan_complete === true;
       delete app.state.startup_scan_complete;
@@ -4270,6 +4281,14 @@ function renderChangeSummary() {
 function readWorkingDraft() {
   try {
     const saved = JSON.parse(localStorage.getItem(workingDraftKey) || 'null');
+    if (saved?.values?.source_kind === 'workbook' && Array.isArray(app.settings.workbook_paths)) {
+      const plant = saved.editor?.sourcePlant || saved.values.plant;
+      const path = app.settings.workbook_paths?.[plant === 'plant2' ? 1 : 0];
+      if (!path || saved.workbookPath !== path || app.state.awaiting_workbooks) return null;
+      if (saved.editor?.sourceSn != null && !app.state.rows.some(row => row.plant === plant
+          && String(row.sn) === String(saved.editor.sourceSn)
+          && row.supplier === saved.originalSupplier && row.inward_date === saved.originalDate)) return null;
+    }
     if (app.state.history_reset && saved?.historyReset !== app.state.history_reset) {
       localStorage.removeItem(workingDraftKey);
       return null;
@@ -4298,7 +4317,11 @@ function saveWorkingDraft() {
   values.certificate_weight = form.elements.namedItem('certificate_weight')?.value || '';
   try {
     const {inlineEdit, summaryHosts, previewFacts, ...savedEditor} = app.editor;
+    const plant = savedEditor.sourcePlant || values.plant;
+    const original = app.state.rows.find(row => row.plant === plant && String(row.sn) === String(savedEditor.sourceSn));
     localStorage.setItem(workingDraftKey, JSON.stringify({ version: 1, historyReset:app.state.history_reset || '', savedAt: new Date().toISOString(), values,
+      workbookPath:app.settings.workbook_paths?.[plant === 'plant2' ? 1 : 0],
+      originalSupplier:original?.supplier, originalDate:original?.inward_date,
       editor: { ...savedEditor, touched: [...app.editor.touched] } }));
     app.editor.workingDraftSaved = true;
     $('#working-draft-status').textContent = app.editor.firstGeneration
@@ -5732,6 +5755,7 @@ function activityTime(record) {
 async function loadHistory() {
   if (app.historyBusy) return;
   app.historyBusy = true;
+  $('#history-list').replaceChildren();
   $('#history-status').textContent = 'Loading recent activity…';
   try {
     const response = await api('/api/history');
@@ -5811,7 +5835,15 @@ async function saveSettings(event, repairReminder = false) {
   setBusy(true, 'Saving settings…', 'Checking the workbook paths and updating your Windows reminder.');
   try {
     const response = await api('/api/settings', payload);
+    const switched = JSON.stringify(app.settings.workbook_paths) !== JSON.stringify(response.settings.workbook_paths);
     app.settings = response.settings;
+    if (switched) {
+      app.workspaceRevision = null;
+      app.bulkSelection = null;
+      app.workbookSyncError = '';
+      $('#history-list').replaceChildren();
+      setState({rows:[], scan_complete:false, startup_snapshot:true, awaiting_workbooks:true}, {preserveSettings:false});
+    }
     updateSettingsDisplay();
     app.settingsBaseline = JSON.stringify(settingsValues());
     if (response.warning) {
@@ -6362,7 +6394,7 @@ async function init() {
   } finally {
     app.loadingWorkspace = false;
     $('#new-button').disabled = false; summarize();
-    if (app.workspaceView === 'analytics') window.CertificateAnalytics?.load();
+    if (app.workspaceView === 'analytics' && !app.state.awaiting_workbooks) window.CertificateAnalytics?.load();
   }
   // Excel reconciliation can be slow (for example, while a workbook is open).
   // Do not make the first usable screen wait for that background check.

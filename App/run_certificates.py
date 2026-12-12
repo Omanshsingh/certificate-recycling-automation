@@ -41,7 +41,7 @@ from certificate_inventory import (scan_inventory, cod_conflicts, verify_publica
                                    unresolved_cod_entries, cod_recovery_message)
 from issuance_safety import (IssuanceTransaction, recover_issuances, latest_issuance,
                              audit_records, workbook_receipt_conflict,
-                             LOOKUP_RECEIPT, current_pdf_is_healthy)
+                             LOOKUP_RECEIPT, current_pdf_is_healthy, digest_bytes)
 
 
 def _safe_cod_name(value: str) -> str:
@@ -1067,6 +1067,12 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                             progress(f"{batch['source_id']} SN {batch['case_id']}: saved {destination.name}")
                     except Exception as exc:
                         report.add(batch, "needs_review", operation_error_message(exc), issue_code="certificate_generation_failure", system_alert=True)
+                # Use the exact snapshots read or committed under the workbook
+                # locks. A later read of the same filename may be another MIS.
+                report.workbook_sources = {
+                    f'plant{index}': [str(session.path.resolve()), digest_bytes(session.data)]
+                    for index, session in enumerate(sessions, 1) if session is not None
+                }
             # A check-only pass cannot change PDFs, so keep the inventory read
             # at the start of this locked operation instead of hashing every
             # saved certificate a second time before returning.

@@ -101,11 +101,56 @@ class SettingsFeedbackTests(unittest.TestCase):
         extra = [dict(plant="plant2", file=str(self.root / "Old.xlsx"), source_kind="workbook"),
                  dict(source_kind="manual")]
         state = {"rows": rows + extra + [dict(rows[0], historical_archive=True)]}
-        self.assertEqual(web_app.workbook_display_scope(state, self.paths)["rows"], rows + extra)
+        self.assertEqual(web_app.workbook_display_scope(state, self.paths)["rows"], rows + [extra[1]])
         save_json(self.settings_path, dict(self.original_settings, workbook_only=True))
         self.assertEqual(web_app.workbook_display_scope(state, self.paths)["rows"], rows)
         history = [dict(r, source_path=r.get("file")) for r in rows + extra]
         self.assertEqual(web_app.workbook_history_scope(history, self.paths), history[:2])
+
+    def test_saved_pdfs_only_follow_connected_workbook_rows(self):
+        current = dict(plant='plant1', file=str(self.paths[0]), source_kind='workbook',
+                       sn='1', certificate_no='15', pdf_relative_path='Auto Generated/new.pdf')
+        old = dict(current, file=str(self.root / 'Old.xlsx'), pdf_relative_path='old.pdf')
+        entries = [dict(path='Certificates/' + r['pdf_relative_path'],
+                        managed_owner={'source_kind':'workbook'}) for r in (current, old)]
+        entries.append(dict(path='Certificates/standalone.pdf'))
+        state = {'rows':[current, old], 'certificate_inventory':{'entries':entries}}
+        scoped = web_app.workbook_display_scope(state, self.paths)
+        self.assertEqual(scoped['certificate_inventory']['entries'], [entries[0], entries[2]])
+        save_json(self.settings_path, dict(self.original_settings, workbook_only=True))
+        scoped = web_app.workbook_display_scope(state, self.paths)
+        self.assertEqual(scoped['certificate_inventory']['entries'], entries[:1])
+
+    def test_switching_both_files_discards_memory_and_disk_snapshots(self):
+        from tests.test_certificate_workflow import make_workbook
+        self.enterContext(patch.object(web_app, 'RESULTS_PATH', self.root / 'Data/Reports/Latest Results.json'))
+        self.enterContext(patch.object(web_app, 'CLIENT_ADDED_TIMES_PATH', self.root / 'added.json'))
+        self.enterContext(patch.object(web_app, 'WORKSPACE_STATE_CACHE', None))
+        for index, path in enumerate(self.paths, 1):
+            make_workbook(path, [{'sn': '1', 'supplier': f'Old {index}'}])
+        old = web_app.refresh(force=True)
+        self.assertTrue(old['scan_complete'])
+        web_app.WORKSPACE_STATE_CACHE = ('previous', old)
+        self.assertEqual(len(web_app.startup_state_snapshot()['state']['rows']), 2)
+        replacements = [self.root / f'Next {i}.xlsx' for i in (1, 2)]
+        for index, path in enumerate(replacements, 1):
+            make_workbook(path, [{'sn': '1', 'supplier': f'New {index}'}])
+        status, _ = self.post_settings(self.body(workbook_paths=list(map(str, replacements))))
+        self.assertEqual(status, 200)
+        self.assertIsNone(web_app.WORKSPACE_STATE_CACHE)
+        self.assertEqual(web_app.startup_state_snapshot()['state']['rows'], [])
+        self.assertFalse(web_app.checked_display_report(replacements)['scan_complete'])
+        fresh = web_app.refresh()
+        self.assertEqual([r['supplier'] for r in fresh['rows']], ['New 1', 'New 2'])
+        web_app.WORKSPACE_STATE_CACHE = ('current', fresh)
+        make_workbook(replacements[1], [{'sn': '1', 'supplier': 'Same name replacement'}])
+        self.assertEqual(web_app.startup_state_snapshot()['state']['rows'], [])
+        self.assertEqual([r['supplier'] for r in web_app.refresh()['rows']], ['New 1', 'Same name replacement'])
+        replacements[0].unlink()
+        self.assertEqual(web_app.startup_state_snapshot()['state']['rows'], [])
+        partial = web_app.refresh()
+        self.assertFalse(partial['scan_complete'])
+        self.assertEqual([r['supplier'] for r in partial['rows'] if r.get('sn')], ['Same name replacement'])
 
     def test_invalid_settings_do_not_write_or_schedule(self):
         cases = [

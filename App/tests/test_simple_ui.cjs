@@ -1638,6 +1638,19 @@ test('Change summary shows exact field differences and both tracking scopes', ()
   assert.match(h.controls.get('#change-scope').textContent,/local tracking.*No Excel row/);
 });
 
+test('Workbook drafts cannot follow a reused serial into a different register or company', () => {
+  const h = harness(); editing(h);
+  h.ui.app.settings.workbook_paths = ['First.xlsx', 'Second.xlsx'];
+  h.ui.app.state.rows = [{plant:'plant1', sn:'1001', supplier:'Acme', inward_date:'2026-10-10'}];
+  assert.equal(h.ui.saveWorkingDraft(), true);
+  assert.ok(h.ui.readWorkingDraft());
+  h.ui.app.settings.workbook_paths[0] = 'Other.xlsx';
+  assert.equal(h.ui.readWorkingDraft(), null);
+  h.ui.app.settings.workbook_paths[0] = 'First.xlsx';
+  h.ui.app.state.rows[0].supplier = 'Another company';
+  assert.equal(h.ui.readWorkingDraft(), null);
+});
+
 test('Working drafts remain local and can be recovered without a backend write', () => {
   const h = harness(); const form = editing(h); form.values.supplier = 'Draft company';
   h.ui.wire();
@@ -3199,6 +3212,20 @@ function configuredSettings(h) {
   vm.runInContext('setBusy = () => {}; refreshState = async () => {};',h.context);
   return h.controls.get('#settings-form');
 }
+
+test('Saving a new pair clears the previous companies before Excel refresh finishes', async () => {
+  const h = harness({fetch:async () => ({ok:true,json:async () => ({settings:{workbook_paths:['A.xlsx','B.xlsx']}})})});
+  const form = configuredSettings(h);
+  h.ui.app.state.rows = [{sn:'1', supplier:'Old company'}];
+  h.ui.app.workspaceRevision = 'old';
+  h.settingsInputs.plant1_path.value = 'A.xlsx';
+  h.settingsInputs.plant2_path.value = 'B.xlsx';
+  await h.ui.saveSettings({preventDefault(){}, currentTarget:form});
+  assert.equal(h.ui.app.workspaceRevision, null);
+  assert.equal(h.ui.app.state.rows.length, 0);
+  assert.equal(h.ui.app.state.awaiting_workbooks, true);
+  assert.equal(h.controls.get('#settings-modal').open, false);
+});
 
 test('One Settings Save schedules only changed reminder preferences, with an explicit repair option', async () => {
   for (const mode of ['paths','enable','time','repair']) {

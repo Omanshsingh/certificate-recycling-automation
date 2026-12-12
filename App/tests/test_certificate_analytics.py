@@ -1,6 +1,7 @@
 """Production dates, corrections, queue totals and drilldown source semantics."""
 from copy import deepcopy
 from datetime import date, datetime
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -135,9 +136,17 @@ class AnalyticsTests(TestCase):
         handler = object.__new__(web_app.Handler)
         handler.path = '/api/analytics?period=week&plant=plant2'
         handler.send_json,handler.send_error_json = Mock(),Mock()
-        with patch.object(web_app,'latest_result',return_value={'rows':[], 'scan_complete':True}), \
+        paths = [str(Path(f'plant{i}.xlsx').resolve()) for i in (1, 2)]
+        rows = [dict(row(str(i)), plant='plant2', file=paths[1], certificate_no=str(i)) for i in range(65)]
+        history = [event(str(i), plant='plant2', key=str(i), source_kind='workbook', source_path=paths[1])
+                   for i in range(65)]
+        for receipt in history:
+            receipt['after']['certificate_fields'] = {}
+        history.append(dict(history[0], source_path=str(Path('old.xlsx').resolve()), cod='9999'))
+        with patch.object(web_app,'load_settings', return_value={'workbook_paths': paths, 'workbook_only': True}), \
+                patch.object(web_app,'checked_display_report',return_value={'rows':rows, 'scan_complete':True}), \
                 patch.object(web_app,'manual_rows',return_value=[]), \
-                patch.object(web_app,'audit_records',return_value=[event(str(i),plant='plant2') for i in range(65)]), \
+                patch.object(web_app,'audit_records',return_value=history), \
                 patch.object(web_app,'scan_inventory',return_value={'entries':[]}), \
                 patch.object(web_app,'refresh') as refresh, patch.object(web_app,'save_json') as save:
             handler._do_get()
