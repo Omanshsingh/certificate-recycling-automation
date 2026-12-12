@@ -71,6 +71,54 @@ class RegisterLayoutTests(unittest.TestCase):
             self.assertEqual(output.active['C2'].value, 'Archive Client')
             self.assertEqual(output.active['C5'].value, 'Pending Client')
 
+    def test_plant_two_future_tab_with_an_archived_copy_and_misaligned_totals(self):
+        book = Workbook()
+        history = book.active
+        history.title = "Completed COD"
+        skipped = book.create_sheet("COD never to be shared")
+        future = book.create_sheet("COD to be shared in future")
+        for sheet in book:
+            sheet.append(["SN", "Inward Date", "Supplier Name", "Location", "Item",
+                          "Weight (KG)", "Form 6 No", "Total Weight in KG"])
+        history.append([1, "01.04.2026", "Historic", "Mumbai", "PC", 4, "F1", "=SUM(F2:F3)"])
+        history.append([None, None, None, None, "Cable", 2])
+        skipped.append(["b", "02.04.2026", "Skipped", "Pune", "TV", 9, "F2", "=SUM(F2:F30)"])
+        future.append([1, "03.04.2026", "New", "Pune", "PC", 3, "F2", 100])
+        future.append([None, None, None, None, "Cable", 1])
+        future.append([1, "01.04.2026", "Historic", "Mumbai", "PC", 4, "F1", "=SUM(F4:F5)"])
+        future.append([None, None, None, None, "Cable", 2])
+        future.append([3, "04.04.2026", "Incomplete", "Pune"])
+        source = self.root / "Original.xlsx"
+        book.save(source)
+        book.close()
+        original = source.read_bytes()
+        prepared = prepare_legacy_register(source, self.root, "plant2")
+        self.assertEqual(source.read_bytes(), original)
+        batches = read_batches(BytesIO(prepared))
+        self.assertEqual([row["case_id"] for row in batches], ["4", "5", "6"])
+        self.assertEqual([row["issued"] for row in batches], ["N/A", "Alert", "Alert"])
+        self.assertEqual(batches.archived_rows, [2, 3])
+        with closing(load_workbook(BytesIO(prepared))) as output:
+            self.assertEqual(output.sheetnames, ["Plant 2"])
+            sheet = output.active
+            self.assertEqual(sheet["J2"].value, "=SUM(H2:H3)")
+            self.assertEqual(sheet["J4"].value, "=SUM(H4:H4)")
+            self.assertEqual(sheet["L4"].value, "b")
+            self.assertEqual(sheet["J5"].value, "=SUM(H5:H6)")
+            self.assertEqual(sheet["M5"].value, future.title)
+            self.assertIsNone(sheet["J7"].value)
+            self.assertTrue({"A5:A6", "C5:C6"} <= {str(area) for area in sheet.merged_cells.ranges})
+        register = self.root / "Plant 2.xlsx"
+        register.write_bytes(prepared)
+        report = {}
+        run(["", register], self.root, check_only=True, read_only_preflight=True,
+            progress=None, report_sink=report)
+        inactive, pending, incomplete = report["rows"]
+        self.assertEqual(inactive["outcome"], "not_applicable")
+        self.assertFalse(inactive.get("system_alert") or inactive["warnings"] or inactive["reminder_due"])
+        self.assertTrue(pending["issuance_blocked"])
+        self.assertEqual(incomplete["outcome"], "needs_review")
+
     def test_single_sheet_mis_keeps_archived_rows_out_of_the_queue(self):
         from datetime import date
 

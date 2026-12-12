@@ -8,7 +8,7 @@ from zipfile import BadZipFile
 from entry_deletion import ENTRY_RESTORE_EXPIRED, _paths, deletion_history, undo_deletion
 from file_fingerprints import fingerprint
 from identifier_rules import identifier, workspace_batches
-from workflow_support import load_settings
+from workflow_support import load_settings, workbook_only_mode
 from workspace_review import review_token
 
 
@@ -68,7 +68,8 @@ def _availability(root, target, data, paths, digests):
 
 def restore_choices(root, selected=None, *, connected_workbook_only=False):
     root = Path(root).resolve()
-    workbooks = load_settings(root)['workbook_paths']
+    settings = load_settings(root)
+    workbooks = settings['workbook_paths']
     paths = [Path(path).expanduser().resolve() if path else None for path in workbooks]
     digests = {}
     rows = []
@@ -76,7 +77,7 @@ def restore_choices(root, selected=None, *, connected_workbook_only=False):
     now = datetime.now(timezone.utc)
     history = deletion_history(root, selected=selected)
     for deadline, target, entries, data in sorted(history, key=lambda item: item[0], reverse=True):
-        if connected_workbook_only and len(connected) == 1:
+        if connected_workbook_only and workbook_only_mode(settings):
             sources = [data.get('path')] if target['kind'] == 'inward' else [item.get('path') for item in data.get('sources', ())]
             if not sources or any(not source or Path(source).resolve() not in connected for source in sources):
                 continue

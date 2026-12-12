@@ -44,13 +44,15 @@ def load_settings(root):
 
     merged = read(defaults_path)
     merged.update(read(local_path))
-    allowed = {"workbook_paths", "certificate_number_prefix", "certificate_number_start",
+    allowed = {"workbook_paths", "workbook_only", "certificate_number_prefix", "certificate_number_start",
                "certificate_number_width", "next_cod", "reminder_time", "reminders_enabled", "backup_destination"}
     settings = {key: value for key, value in merged.items() if key in allowed}
     paths = settings.get("workbook_paths", ["", ""])
     if not isinstance(paths, list) or len(paths) > 2 or any(not isinstance(item, str) for item in paths):
         raise ValueError("Settings need the two plant Excel file paths.")
     settings["workbook_paths"] = (paths + ["", ""])[:2]
+    if not isinstance(settings.get("workbook_only", False), bool):
+        raise ValueError("workbook_only must be true or false.")
     for key, default, low, high in (("certificate_number_start", 1, 1, 999999999999),
                                     ("certificate_number_width", 4, 1, 18)):
         value = settings.get(key, default)
@@ -77,6 +79,13 @@ def load_settings(root):
         raise ValueError('Choose a valid backup folder.')
     settings['backup_destination'] = destination
     return settings
+
+
+def workbook_only_mode(settings, paths=None):
+    """Limit the displayed workspace without deleting local records or freeing their CODs."""
+    paths = settings["workbook_paths"] if paths is None else paths
+    count = sum(bool(path and str(path).strip()) for path in paths)
+    return count == 1 or (count == 2 and settings.get("workbook_only") is True)
 
 
 def workbook_slots(values):

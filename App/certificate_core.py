@@ -478,6 +478,8 @@ def _read_batches(path):
                 saved_issues.append(str(exc))
             current = {
                 "case_id": case_id,
+                "_legacy_never_share": (legacy_source_col is not None
+                                        and norm(raw[legacy_source_col]) == "codnevertobeshared"),
                 "source_row": excel_row,
                 "inward_date": excel_date(raw[cols["inward_date"]], epoch, parse_date),
                 "raw_inward_date": raw[cols["inward_date"]],

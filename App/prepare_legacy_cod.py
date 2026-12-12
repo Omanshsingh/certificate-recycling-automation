@@ -1,5 +1,6 @@
-"""Prepare a new one-sheet Plant 1 register from a three-tab legacy COD MIS."""
+"""Prepare a new one-sheet plant register from a three-tab legacy COD MIS."""
 from argparse import ArgumentParser
+from copy import copy
 from contextlib import closing
 from io import BytesIO
 import os
@@ -24,6 +25,7 @@ from workbook_store import repair_register_borders
 
 
 TABS = ("Completed COD", "COD never to be shared", "Pending COD")
+FUTURE_TAB = "COD to be shared in future"
 REGISTER_FIELDS = (
     "sn", "inward_date", "supplier", "location", "item", "quantity", "per_piece_weight",
     "weight", "form6", "total_weight", "reference", "source_sn", "legacy_cod_source", "comments",
@@ -92,17 +94,50 @@ def _source_blocks(sheet):
         yield sheet, cols, column_map, row, end
 
 
-def _write_block(sheet, block, destination, styles):
+def _block_signature(block):
+    """Compare entire source entries, including formulas relative to their first row."""
     source, cols, column_map, first, end = block
+    rows = {row: row - first + 1 for row in range(first, end + 1)}
+    signature = []
+    for row in rows:
+        for col, target in sorted(column_map.items()):
+            cell = source.cell(row, col)
+            value = cell.value
+            if cell.data_type == "f":
+                try:
+                    value = _mapped_formula(value, rows, column_map)
+                except (KeyError, ValueError):
+                    # An out-of-block formula is never evidence of a duplicate.
+                    return (source.title, first)
+            elif target in (1, 9, 11, 18):
+                value = _identity(cell)
+            signature.append((rows[row], target, cell.data_type, value))
+    return tuple(signature)
+
+
+def _write_block(sheet, block, destination, styles, *, material_totals=False):
+    source, cols, column_map, first, end = block
+    if material_totals:
+        # Some MIS forms leave empty material slots below an incomplete inward.
+        while end > first and all(source.cell(end, col).value is None for col in column_map):
+            end -= 1
     row_map = {row: destination + row - first for row in range(first, end + 1)}
     for old, new in row_map.items():
         for col, style in enumerate(styles, 1):
-            sheet.cell(new, col)._style = style
+            sheet.cell(new, col)._style = copy(style)
         for col, new_col in column_map.items():
             cell = source.cell(old, col)
             value = cell.value
             if value is None:
                 continue
+            if material_totals and new_col == OUTPUT_COLUMNS["total_weight"] and old == first:
+                # A copied SUM may extend into the next client or omit items.
+                # Only replace simple totals over the source weight column.
+                weight = get_column_letter(cols["weight"])
+                if isinstance(value, (int, float)) or (cell.data_type == "f" and re.fullmatch(
+                        rf"=\+?SUM\({weight}\d+(?::{weight}\d+)?\)", value, re.I)):
+                    continue
+                raise ValueError(f'Check the total at "{source.title}" {cell.coordinate}.')
             if cell.data_type == "f":
                 try:
                     value = _mapped_formula(value, row_map, column_map)
@@ -120,6 +155,11 @@ def _write_block(sheet, block, destination, styles):
                 output.data_type = "s"
     sheet.cell(destination, 12, _identity(source.cell(first, cols["sn"])))
     sheet.cell(destination, 13, source.title)
+    if material_totals:
+        last = row_map[end]
+        weights = [sheet.cell(row, 8) for row in range(destination, last + 1)]
+        if all(cell.value is not None for cell in weights):
+            sheet.cell(destination, 10, f"=SUM(H{destination}:H{last})")
     return destination + len(row_map)
 
 
@@ -128,7 +168,7 @@ def _write_excel_history(sheet, history, destination, styles):
         last = _write_block(sheet, block, destination, styles) - 1
         status = sheet.cell(destination, 20, "Archived Completed")
         status.fill = PatternFill("solid", fgColor="FFE4E7EB")
-        for column in (1, 3):
+        for column in (1, 2, 3, 4, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20):
             if last > destination and all(sheet.cell(row, column).value is None
                                           for row in range(destination + 1, last + 1)):
                 sheet.merge_cells(start_row=destination, end_row=last, start_column=column, end_column=column)
@@ -136,14 +176,16 @@ def _write_excel_history(sheet, history, destination, styles):
     return destination
 
 
-def prepare_legacy_register(source, root):
+def prepare_legacy_register(source, root, plant="plant1"):
     """Retain the source data in a new register and assign fresh working SNs."""
     with closing(load_workbook(source, rich_text=False)) as legacy, closing(
-            load_workbook(BytesIO(plant_workbook_bytes("plant1")))) as book:
-        if set(legacy.sheetnames) != set(TABS):
+            load_workbook(BytesIO(plant_workbook_bytes(plant)))) as book:
+        pending_tab = FUTURE_TAB if plant == "plant2" and FUTURE_TAB in legacy else TABS[2]
+        tabs = (*TABS[:2], pending_tab)
+        if set(legacy.sheetnames) != set(tabs):
             raise ValueError("Choose a workbook with the three original COD MIS tabs.")
         sheet = book.active
-        sheet.title = "Plant 1"
+        sheet.title = "Plant 2" if plant == "plant2" else "Plant 1"
         sheet.insert_cols(12, 2)
         for index, (heading, width) in enumerate(zip(
                 (*HEADERS[:11], "Source SN", "Legacy COD Source", *HEADERS[11:]),
@@ -151,6 +193,10 @@ def prepare_legacy_register(source, root):
             cell = sheet.cell(1, index, heading)
             cell._style = sheet["A1"]._style
             sheet.column_dimensions[cell.column_letter].width = width
+        if plant == "plant2":
+            for letter, width in {"C": 32, "D": 23, "E": 32, "M": 30, "N": 36,
+                                  "O": 32, "P": 36, "T": 25}.items():
+                sheet.column_dimensions[letter].width = width
         template_styles = [sheet.cell(2, col)._style or sheet["A2"]._style
                            for col in range(1, len(REGISTER_FIELDS) + 1)]
         for validation in sheet.data_validations.dataValidation:
@@ -161,8 +207,13 @@ def prepare_legacy_register(source, root):
             rule.formula = [formula.replace("$R", "$T") for formula in rule.formula]
             sheet.conditional_formatting.add("T2:T10000", rule)
 
-        history, skipped, pending = [list(_source_blocks(legacy[tab])) for tab in TABS]
-        reserved = reserved_workbook_serials(root, "plant1")
+        history, skipped, pending = [list(_source_blocks(legacy[tab])) for tab in tabs]
+        if plant == "plant2":
+            completed = {_block_signature(block) for block in history}
+            pending = [block for block in pending if _block_signature(block) not in completed]
+            if any("weight" not in block[1] for block in pending + skipped):
+                raise ValueError("Check the Plant 2 material weight headings.")
+        reserved = reserved_workbook_serials(root, plant)
         for source_sheet, cols, _, row, _ in (*skipped, *pending):
             serial = _identity(source_sheet.cell(row, cols["sn"]))
             if re.fullmatch(r"[0-9]{1,12}", serial):
@@ -170,7 +221,7 @@ def prepare_legacy_register(source, root):
         for record in read_register(root)["records"]:
             link = record.get("details", {}).get("destruction_source") or {}
             serial = text(link.get("case_id"))
-            if link.get("plant") == "plant1" and re.fullmatch(r"[0-9]{1,12}", serial):
+            if link.get("plant") == plant and re.fullmatch(r"[0-9]{1,12}", serial):
                 reserved.add(int(serial))
         next_sn = max(reserved, default=0) + 1
 
@@ -183,7 +234,8 @@ def prepare_legacy_register(source, root):
         first_working = destination
         for block in sorted(pending + skipped, key=date_key):
             source_sheet, _, _, first, _ = block
-            following = _write_block(sheet, block, destination, template_styles)
+            following = _write_block(sheet, block, destination, template_styles,
+                                     material_totals=plant == "plant2")
             status_cell = sheet.cell(destination, 20)
             sheet.cell(destination, 1, str(next_sn))
             next_sn += 1
@@ -193,7 +245,7 @@ def prepare_legacy_register(source, root):
                 if not text(cod.value) and not text(cod_date.value):
                     continue
                 reference = sheet.cell(position, 11)
-                if (source_sheet.title == TABS[2] and position == destination
+                if (source_sheet.title == pending_tab and position == destination
                         and not text(reference.value) and not text(cod_date.value)
                         and LEGACY_REFERENCE.fullmatch(text(cod.value))):
                     reference.value, cod.value = cod.value, None
@@ -212,7 +264,11 @@ def prepare_legacy_register(source, root):
             sheet.cell(row["source_row"], 20, {"na": "N/A", "alert": "Alert", "ready": "Ready"}[status])
         output = BytesIO()
         book.save(output)
-    return repair_register_borders(output.getvalue())
+    result = repair_register_borders(output.getvalue())
+    if plant == "plant2":
+        from register_presentation import normalize_register_presentation
+        result = normalize_register_presentation(result, wrap_only=True, fit_register=True)
+    return result
 
 
 def restore_excel_history(data, original):
@@ -254,6 +310,8 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Original three-tab Excel workbook")
     parser.add_argument("destination", type=Path, help="New consolidated .xlsx workbook")
+    parser.add_argument("--plant", choices=("plant1", "plant2"), default="plant1",
+                        help="Plant whose serial numbers and saved links should be checked")
     parser.add_argument("--restore-excel-history", type=Path, metavar="ORIGINAL",
                         help="Restore the original MIS Completed COD tab to an existing working-only register")
     args = parser.parse_args()
@@ -264,7 +322,7 @@ def main():
     try:
         result = (restore_excel_history(args.source.read_bytes(), args.restore_excel_history)
                   if args.restore_excel_history
-                  else prepare_legacy_register(args.source, DATA_ROOT))
+                  else prepare_legacy_register(args.source, DATA_ROOT, args.plant))
         temporary = None
         try:
             with NamedTemporaryFile(dir=args.destination.resolve().parent, suffix=".xlsx", delete=False) as output:

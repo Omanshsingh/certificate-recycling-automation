@@ -95,6 +95,18 @@ class SettingsFeedbackTests(unittest.TestCase):
             command, capture_output=True, text=True, timeout=60, check=False,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
+    def test_two_connected_workbooks_can_exclude_stale_and_standalone_rows(self):
+        rows = [dict(plant=f"plant{i}", file=str(path), source_kind="workbook")
+                for i, path in enumerate(self.paths, 1)]
+        extra = [dict(plant="plant2", file=str(self.root / "Old.xlsx"), source_kind="workbook"),
+                 dict(source_kind="manual")]
+        state = {"rows": rows + extra + [dict(rows[0], historical_archive=True)]}
+        self.assertEqual(web_app.workbook_display_scope(state, self.paths)["rows"], rows + extra)
+        save_json(self.settings_path, dict(self.original_settings, workbook_only=True))
+        self.assertEqual(web_app.workbook_display_scope(state, self.paths)["rows"], rows)
+        history = [dict(r, source_path=r.get("file")) for r in rows + extra]
+        self.assertEqual(web_app.workbook_history_scope(history, self.paths), history[:2])
+
     def test_invalid_settings_do_not_write_or_schedule(self):
         cases = [
             ({"workbook_paths": "not a list"}, "Choose a file"),

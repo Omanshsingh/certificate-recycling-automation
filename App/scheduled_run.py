@@ -21,6 +21,7 @@ from workflow_support import (
     open_alert_workbooks,
     schedule_one_hour_reminder,
     show_centered_reminder,
+    workbook_only_mode,
 )
 
 
@@ -56,7 +57,7 @@ def main(root=None, reminder_only=False):
                     run(paths, root, check_only=True, progress=lambda _: None, report_sink=snapshot)
                 from certificate_drafts import reconcile_manual, manual_rows
                 reconcile_manual(root)
-                if sum(bool(path) for path in paths) != 1:
+                if not workbook_only_mode(settings, paths):
                     snapshot['rows'] = [row for row in snapshot.get('rows', [])
                                         if row.get('source_kind') != 'manual'] + manual_rows(root)
                 result = snapshot

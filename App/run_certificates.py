@@ -33,7 +33,7 @@ from certificate_core import (
     status_value,
 )
 from workbook_store import LockBusyError, WorkbookSession, WorkbookSnapshot, stage_certificate_details
-from workflow_support import Report, load_settings, run_lock, operation_error_message, workbook_slots
+from workflow_support import Report, load_settings, run_lock, operation_error_message, workbook_slots, workbook_only_mode
 from app_paths import resource
 from certificate_templates import TEMPLATE_ROOT, template_id, validate_fields, layout_warnings
 from certificate_inventory import (scan_inventory, cod_conflicts, verify_publication,
@@ -477,7 +477,7 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
             if all(paths) and (paths[0] == paths[1]
                                or (paths[0].is_file() and paths[1].is_file() and paths[0].samefile(paths[1]))):
                 raise ValueError("Plant 1 and Plant 2 must be two different Excel files.")
-            only_plant = None if all(paths) else ('plant1' if paths[0] else 'plant2')
+            workbook_only = workbook_only_mode(settings, paths)
 
             backup_dir = root / "Data" / "Workbook Backups"
             output_folder = root / "Certificates"
@@ -537,7 +537,7 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                                     by_serial.setdefault(str(batch['case_id']).strip().casefold(), batch)
                                 batches_by_plant[plant] = by_serial
                             source = batches_by_plant[plant].get(str(link.get('case_id')).strip().casefold())
-                            if only_plant and (source is None or not linked_hdd_matches_workbook(source, hdd)):
+                            if workbook_only and (source is None or not linked_hdd_matches_workbook(source, hdd)):
                                 continue
                             if source is None:
                                 repaired = recover_hdd_tracking_link(
@@ -658,9 +658,12 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                 renumbered = False
                 finish_stage('validation')
                 linked_records = manual_records
-                if only_plant:
+                if workbook_only:
                     from hdd_workbook import records_linked_to_workbook
-                    linked_records = records_linked_to_workbook(manual_records, only_plant, batches)
+                    linked_records = []
+                    for plant in {batch["source_id"] for batch in batches}:
+                        plant_batches = [batch for batch in batches if batch["source_id"] == plant]
+                        linked_records.extend(records_linked_to_workbook(manual_records, plant, plant_batches))
                 hdd_statuses = (linked_hdd_statuses_by_inward(root, linked_records, as_of)
                                 if not read_only_preflight else {})
                 for index, batch in enumerate(batches):
@@ -710,6 +713,15 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                     recycling_state = (checked_recycling_status(batch, as_of) if details is None
                                        else status_value(batch.get("_recycling_status", batch.get("issued"))))
                     state = recycling_state
+                    if (state == 'na' and batch.get('_legacy_never_share')
+                            and not batch.get('duplicate_serial_number') and not inward_hdd_statuses
+                            and not batch.get('cod_no') and not batch.get('cod_date')):
+                        # Legacy no-share entries are informational. Retain the original
+                        # identity checks for saves and any change back to active work.
+                        inactive = dict(batch, _effective_certificate_status='na',
+                                        record_identity_conflict='', blocking_issues=[])
+                        report.add(inactive, 'not_applicable', 'N/A — no certificate is required.')
+                        continue
                     if batch.get('duplicate_serial_number') or batch.get('record_identity_conflict'):
                         batch['_issuance_blocked'] = True
                         report.add(batch, 'needs_review', ' '.join(batch['blocking_issues']),

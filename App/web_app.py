@@ -29,7 +29,7 @@ from run_certificates import run, find_certificate, workbook_cod_ownership_issue
 from workbook_store import LockBusyError, update_issued_status, WorkbookSession, WorkbookSnapshot, stage_certificate_details
 from workbook_metadata import read_details, lookup_details, write_details
 from workflow_support import Report, load_settings, open_excel_record, open_excel_workbook, save_json, operation_error_message
-from workflow_support import workbook_for_plant, workbook_slots
+from workflow_support import workbook_for_plant, workbook_slots, workbook_only_mode
 from zipfile import BadZipFile
 from certificate_drafts import (clean_details, save_draft, generate_draft, complete_draft,
                                 prepare_certificate, manual_rows, material_items, reconcile_manual,
@@ -483,7 +483,7 @@ def configured_paths(settings=None, allow_unavailable=False):
 def workbook_display_scope(state, slots):
     connected = {f'plant{index}': path for index, path in enumerate(slots, 1) if path is not None}
     state = dict(state, rows=[row for row in state['rows'] if not row.get('historical_archive')])
-    if len(connected) != 1:
+    if not workbook_only_mode(load_settings(ROOT), slots):
         return state
     rows = [row for row in state['rows'] if row.get('source_kind') != 'manual'
             and row.get('plant') in connected and row.get('file')
@@ -500,10 +500,10 @@ def workbook_display_scope(state, slots):
 
 def workbook_history_scope(history, slots):
     connected = [path for path in slots if path is not None]
-    if len(connected) != 1:
+    if not workbook_only_mode(load_settings(ROOT), slots):
         return history
     return [entry for entry in history if entry.get('source_kind') == 'workbook'
-            and entry.get('source_path') and Path(entry['source_path']).resolve() == connected[0]]
+            and entry.get('source_path') and Path(entry['source_path']).resolve() in connected]
 
 
 class ClientAddRequestEnded(ValueError):
@@ -830,7 +830,7 @@ def workspace_state(recheck_obsolete=True, inventory=None):
     connected = {f'plant{index}': path for index, path in enumerate(slots, 1) if path is not None}
     if not connected:
         return disconnected_workbook_state()
-    workbook_only = len(connected) == 1
+    workbook_only = workbook_only_mode(load_settings(ROOT), slots)
     report = latest_result()
     reset_path = ROOT / 'Data' / 'History Reset.json'
     report['history_reset'] = json.loads(reset_path.read_text(encoding='utf-8')).get('id', '') if reset_path.exists() else ''
@@ -1493,7 +1493,7 @@ def _linked_hdd_statuses(plant, sn, records=None, source=None):
 
 
 def visible_hdd_links(plant, batches, records):
-    if sum(bool(path) for path in load_settings(ROOT)['workbook_paths']) == 1:
+    if workbook_only_mode(load_settings(ROOT)):
         from hdd_workbook import records_linked_to_workbook
         return records_linked_to_workbook(records, plant, batches)
     return records
@@ -2670,7 +2670,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path.endswith('/deletion-choices'):
                     from entry_deletion import deletion_choices
                     payload = deletion_choices(ROOT)
-                    if sum(bool(value) for value in load_settings(ROOT)['workbook_paths']) == 1:
+                    if workbook_only_mode(load_settings(ROOT)):
                         payload['rows'] = [row for row in payload['rows'] if row.get('source_kind') == 'workbook']
                 else:
                     from entry_restore import restore_choices
@@ -2738,7 +2738,7 @@ class Handler(BaseHTTPRequestHandler):
                 slots = workbook_slots(load_settings(ROOT)['workbook_paths'])
                 inventory = scan_inventory(ROOT)
                 history = workbook_history_scope(audit_records(ROOT), slots)
-                if sum(path is not None for path in slots) == 1:
+                if workbook_only_mode(load_settings(ROOT), slots):
                     scoped = workbook_display_scope(report, slots)
                     rows = current_pdf_rows(scoped['rows'], inventory=inventory, history=history)
                     inventory = workbook_display_scope({'rows': rows, 'certificate_inventory': inventory},

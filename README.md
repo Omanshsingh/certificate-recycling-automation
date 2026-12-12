@@ -120,7 +120,17 @@ If the client has a three-tab Plant 1 MIS with **Completed COD**, **COD never to
 python .\App\prepare_legacy_cod.py ".\Plant Workbooks\Pending COD MIS - Plant 1.xlsx" ".\Plant Workbooks\Plant 1 COD Register - Consolidated.xlsx"
 ```
 
-The new worksheet keeps pre-automation completed entries visible in Excel as **Archived Completed**. The app skips those rows for display, counts, reminders, COD numbering, and certificate creation. Pending rows and **N/A** rows form the working register. Working serial numbers follow inward dates. In Settings, choose the new workbook for Plant 1. A single connected workbook is supported. Disconnect Plant 2 only if it should be out of this desktop's working list. Review the **Alert** rows before issuing.
+For a Plant 2 MIS, use the Plant 2 option. It accepts **COD to be shared in future** or **Pending COD** as the pending tab.
+
+```powershell
+python .\App\prepare_legacy_cod.py --plant plant2 ".\Plant Workbooks\Pending COD MIS - Plant 2.xlsx" ".\Plant Workbooks\Plant 2 COD Register - Consolidated.xlsx"
+```
+
+The Plant 2 import keeps an exact copy of a completed inward in the archive only, even when it also appears on the pending tab. A matching SN alone does not establish a duplicate. Working totals use each inward's own material weights. Check differences against the original MIS before issuing. The original files are preserved.
+
+The new worksheet keeps pre-automation completed entries visible in Excel as **Archived Completed**. The app skips those rows for display, counts, reminders, COD numbering, and certificate creation. Pending rows and **N/A** rows form the working register. Working serial numbers follow inward dates. In Settings, choose each new workbook for its matching plant and refresh. A single connected workbook is also supported. Review the **Alert** rows before issuing. Use the importer only for an initial conversion. Keep the working register for subsequent app updates.
+
+To show only the two connected registers, close the app and set `"workbook_only": true` in the desktop's existing `settings.local.json`. Reopen the app and refresh. This hides standalone local records from the dashboard, history, analytics and reminders. Existing records and reserved COD numbers remain saved. Omit this option or set it to `false` to include standalone records again when both plants are connected.
 
 If the previous release removed Excel history, close the workbook and restore the historical display from the original MIS into a new copy of the working register. Select the restored copy in Settings. The command preserves working entries and their existing serial and COD numbers.
 
