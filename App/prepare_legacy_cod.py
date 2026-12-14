@@ -26,7 +26,7 @@ TABS = ("Completed COD", "COD never to be shared", "Pending COD")
 FUTURE_TAB = "COD to be shared in future"
 REGISTER_FIELDS = (
     "sn", "inward_date", "supplier", "location", "item", "quantity", "per_piece_weight",
-    "weight", "form6", "total_weight", "reference", "source_sn", "legacy_cod_source", "comments",
+    "weight", "form6", "total_weight", "reference", "comments",
     "transporter_details", "docket_vehicle_no", "weight_slip_scale", "cod_no", "cod_date", "issued",
 )
 OUTPUT_COLUMNS = {key: index for index, key in enumerate(REGISTER_FIELDS, 1)}
@@ -85,7 +85,8 @@ def _source_blocks(sheet):
         raise ValueError(f'Sheet "{sheet.title}" contains data before its first serial number.')
     for row in sheet.iter_rows(min_row=first + 1, max_row=final):
         for cell in row:
-            if cell.value is not None and cell.column not in column_map:
+            if (cell.value is not None and cell.column not in column_map
+                    and norm(sheet.cell(first, cell.column).value) not in {'sourcesn', 'legacycodsource'}):
                 raise ValueError(f'Sheet "{sheet.title}" has an unsupported populated column at {cell.coordinate}.')
     for index, row in enumerate(starts):
         end = starts[index + 1] - 1 if index + 1 < len(starts) else final
@@ -151,8 +152,6 @@ def _write_block(sheet, block, destination, styles, *, material_totals=False):
                 output.number_format = "dd/mm/yy"
             if isinstance(value, str) and value.startswith("=") and cell.data_type != "f":
                 output.data_type = "s"
-    sheet.cell(destination, 12, _identity(source.cell(first, cols["sn"])))
-    sheet.cell(destination, 13, source.title)
     if material_totals:
         last = row_map[end]
         weights = [sheet.cell(row, 8) for row in range(destination, last + 1)]
@@ -164,9 +163,9 @@ def _write_block(sheet, block, destination, styles, *, material_totals=False):
 def _write_excel_history(sheet, history, destination, styles):
     for block in history:
         last = _write_block(sheet, block, destination, styles) - 1
-        status = sheet.cell(destination, 20, "Archived Completed")
+        status = sheet.cell(destination, OUTPUT_COLUMNS['issued'], "Archived Completed")
         status.fill = PatternFill("solid", fgColor="FFE4E7EB")
-        for column in (1, 2, 3, 4, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20):
+        for column in (1, 2, 3, 4, 9, 10, 11, 12, 13, 14, 15, 16, 17, OUTPUT_COLUMNS['issued']):
             if last > destination and all(sheet.cell(row, column).value is None
                                           for row in range(destination + 1, last + 1)):
                 sheet.merge_cells(start_row=destination, end_row=last, start_column=column, end_column=column)
@@ -184,26 +183,22 @@ def prepare_legacy_register(source, root, plant="plant1"):
             raise ValueError("Choose a workbook with the three original COD MIS tabs.")
         sheet = book.active
         sheet.title = "Plant 2" if plant == "plant2" else "Plant 1"
-        sheet.insert_cols(12, 2)
-        for index, (heading, width) in enumerate(zip(
-                (*HEADERS[:11], "Source SN", "Legacy COD Source", *HEADERS[11:]),
-                (*WIDTHS[:11], 12, 22, *WIDTHS[11:])), 1):
+        for index, (heading, width) in enumerate(zip(HEADERS, WIDTHS), 1):
             cell = sheet.cell(1, index, heading)
             cell._style = sheet["A1"]._style
             sheet.column_dimensions[cell.column_letter].width = width
         if plant == "plant2":
             for letter, width in {"C": 32, "D": 23, "E": 32, "M": 30, "N": 36,
-                                  "O": 32, "P": 36, "T": 25}.items():
+                "O": 32, "P": 36, "R": 25}.items():
                 sheet.column_dimensions[letter].width = width
         template_styles = [sheet.cell(2, col)._style or sheet["A2"]._style
                            for col in range(1, len(REGISTER_FIELDS) + 1)]
         for validation in sheet.data_validations.dataValidation:
-            validation.sqref = "T2:T10000"
+            validation.sqref = "R2:R10000"
         rules = [rule for group in sheet.conditional_formatting for rule in sheet.conditional_formatting[group]]
         sheet.conditional_formatting = ConditionalFormattingList()
         for rule in rules:
-            rule.formula = [formula.replace("$R", "$T") for formula in rule.formula]
-            sheet.conditional_formatting.add("T2:T10000", rule)
+            sheet.conditional_formatting.add("R2:R10000", rule)
 
         history, skipped, pending = [list(_source_blocks(legacy[tab])) for tab in tabs]
         if plant == "plant2":
@@ -218,17 +213,16 @@ def prepare_legacy_register(source, root, plant="plant1"):
 
         destination = _write_excel_history(sheet, history, 2, template_styles)
         first_working = destination
-        # Source SN preserves the old MIS number. Only working inwards take a
-        # place in this plant's new sequence, one per material group.
+        # Working inwards take a place in this plant's new sequence.
         for next_sn, block in enumerate(sorted(pending + skipped, key=date_key), 1):
             source_sheet, _, _, first, _ = block
             following = _write_block(sheet, block, destination, template_styles,
                                      material_totals=plant == "plant2")
-            status_cell = sheet.cell(destination, 20)
+            status_cell = sheet.cell(destination, OUTPUT_COLUMNS['issued'])
             sheet.cell(destination, 1, str(next_sn))
             status_cell.value = "N/A" if source_sheet.title == TABS[1] else None
             for position in range(destination, following):
-                cod, cod_date = sheet.cell(position, 18), sheet.cell(position, 19)
+                cod, cod_date = sheet.cell(position, OUTPUT_COLUMNS['cod_no']), sheet.cell(position, OUTPUT_COLUMNS['cod_date'])
                 if not text(cod.value) and not text(cod_date.value):
                     continue
                 reference = sheet.cell(position, 11)
@@ -248,7 +242,7 @@ def prepare_legacy_register(source, root, plant="plant1"):
             raise ValueError("The new register could not be reconciled with the source rows.")
         for row in parsed:
             status = checked_recycling_status(row)
-            sheet.cell(row["source_row"], 20, {"na": "N/A", "alert": "Alert", "ready": "Ready"}[status])
+            sheet.cell(row["source_row"], OUTPUT_COLUMNS['issued'], {"na": "N/A", "alert": "Alert", "ready": "Ready"}[status])
         output = BytesIO()
         book.save(output)
     result = repair_register_borders(output.getvalue())
@@ -263,7 +257,7 @@ def restore_excel_history(data, original):
     before = read_batches(BytesIO(data))
     if not before.consolidated_mis or before.archived_rows:
         raise ValueError("Choose a prepared working-only register with its completed history removed.")
-    headings = (*HEADERS[:11], "Source SN", "Legacy COD Source", *HEADERS[11:])
+    headings = HEADERS
     with closing(load_workbook(BytesIO(data))) as book:
         sheet, header, _ = select_register(book)
         if len(book.worksheets) != 1 or any(sheet.cell(header, col).value != value

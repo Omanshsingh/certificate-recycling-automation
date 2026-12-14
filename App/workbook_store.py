@@ -1397,7 +1397,7 @@ def _add_alert_conditional_formatting(sheet_xml, *, sn_column, date_column,
     )
     managed_formulas = {overdue_formula, attention_formula, previous_formula, legacy_formula}
     if legacy_source_column:
-        active = f'UPPER(TRIM(${legacy_source_column}2))<>"COMPLETED COD"'
+        active = f'SUBSTITUTE(UPPER(TRIM(${legacy_source_column}2))," ","")<>"ARCHIVEDCOMPLETED"'
         overdue_formula = f'{overdue_formula[:-1]},{active})'
         attention_formula = f'{attention_formula[:-1]},{active})'
         managed_formulas.update((overdue_formula, attention_formula))
@@ -1839,7 +1839,7 @@ class WorkbookSession:
             status_updates = []
             tracking_updates = []
             classified = []
-            excluded_rows = set(read_batches(BytesIO(prepared)).archived_rows) if 'legacy_cod_source' in cols else set()
+            excluded_rows = set(read_batches(BytesIO(prepared)).archived_rows)
             original_serials = {str(new).casefold(): str(old).casefold() for old, new in serial_changes.items()}
             for row_number in range(first_row, sheet.max_row + 1):
                 if row_number in excluded_rows:
@@ -1935,8 +1935,7 @@ class WorkbookSession:
                 date_attention_columns=date_attention_columns,
                 overdue_dxf_id=red_dxf, attention_dxf_id=date_attention_dxf,
                 row_limit=row_limit, first_row=first_row,
-                legacy_source_column=(get_column_letter(cols['legacy_cod_source'] + 1)
-                                      if 'legacy_cod_source' in cols else None),
+                legacy_source_column=status_column,
             )
             updated = prepared
             if updated_styles != styles_xml or updated_sheet != original_sheet_xml:

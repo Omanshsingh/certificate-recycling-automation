@@ -537,7 +537,7 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                                     by_serial.setdefault(str(batch['case_id']).strip().casefold(), batch)
                                 batches_by_plant[plant] = by_serial
                             source = batches_by_plant[plant].get(str(link.get('case_id')).strip().casefold())
-                            if (workbook_only or (source and 'legacy_cod_source' in source.get('column_mapping', {}))) and (
+                            if (workbook_only or (source and source.get('column_mapping', {}).get('consolidated_mis'))) and (
                                     source is None or not linked_hdd_matches_workbook(source, hdd)):
                                 continue
                             if source is None:
@@ -663,7 +663,7 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                     linked = []
                     for plant in {batch["source_id"] for batch in batches}:
                         plant_batches = [batch for batch in batches if batch["source_id"] == plant]
-                        if workbook_only or 'legacy_cod_source' in plant_batches[0].get('column_mapping', {}):
+                        if workbook_only or plant_batches[0].get('column_mapping', {}).get('consolidated_mis'):
                             linked.extend(records_linked_to_workbook(records, plant, plant_batches))
                         else:
                             linked.extend(r for r in records if (r['details'].get('destruction_source') or {}).get('plant') == plant)

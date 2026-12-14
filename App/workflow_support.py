@@ -438,7 +438,7 @@ def open_excel_record(workbook, sheet_name, row_number, *, case_id=None, header_
     if not powershell:
         raise OSError("Excel could not be opened at the selected row. Ask IT to check this computer's Excel setup.")
     encode = lambda value: base64.b64encode(str(value).encode("utf-8")).decode("ascii")
-    aliases = json.dumps({key:sorted(ALIASES[key]) for key in ('sn','item','quantity','per_piece_weight','weight','legacy_cod_source')})
+    aliases = json.dumps({key:sorted(ALIASES[key]) for key in ('sn','item','quantity','per_piece_weight','weight','issued')})
     script = (
         "$ErrorActionPreference='Stop'; "
         f"$path=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encode(path)}')); "
@@ -472,12 +472,12 @@ def open_excel_record(workbook, sheet_name, row_number, *, case_id=None, header_
         "$lastRow=$usedLast; "
         "if($lastRow -le $headerRow){throw 'This client is no longer in the workbook.'}; "
         "$serials=$sheet.Range($cells.Item($headerRow+1,$snColumn),$cells.Item($lastRow,$snColumn)).Value2; "
-        "$origins=$null; if($mapping.ContainsKey('legacy_cod_source')){ "
-        "$originColumn=$mapping['legacy_cod_source']; "
+        "$origins=$null; if($mapping.ContainsKey('issued')){ "
+        "$originColumn=$mapping['issued']; "
         "$origins=$sheet.Range($cells.Item($headerRow+1,$originColumn),$cells.Item($lastRow,$originColumn)).Value2}; "
         "$matchingRows=@(); for($index=1;$index -le $lastRow-$headerRow;$index++){ "
         "$origin=if($origins -is [array]){$origins[$index,1]}else{$origins}; "
-        "if((([string]$origin) -replace '[^a-zA-Z0-9]','') -ieq 'completedcod'){continue}; "
+        "if((([string]$origin) -replace '[^a-zA-Z0-9]','') -ieq 'archivedcompleted'){continue}; "
         "$serialRaw=if($serials -is [array]){$serials[$index,1]}else{$serials}; $value=([string]$serialRaw).Trim(); "
         "if($serialRaw -is [double] -and [Math]::Truncate($serialRaw) -eq $serialRaw "
         "-and $clientId -match '^-?[0-9]+$' -and [double]$clientId -eq $serialRaw){ "

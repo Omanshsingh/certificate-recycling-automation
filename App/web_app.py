@@ -1553,7 +1553,7 @@ def _linked_hdd_statuses(plant, sn, records=None, source=None):
 
 def visible_hdd_links(plant, batches, records):
     if (workbook_only_mode(load_settings(ROOT))
-            or any('legacy_cod_source' in row.get('column_mapping', {}) for row in batches)):
+            or any(row.get('column_mapping', {}).get('consolidated_mis') for row in batches)):
         from hdd_workbook import records_linked_to_workbook
         return records_linked_to_workbook(records, plant, batches)
     return records

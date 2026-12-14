@@ -327,12 +327,16 @@ def _read_batches(path):
             if sheet_name == 'Pending COD' and archive.title in LEGACY_COD_ARCHIVES
             and (header := register_header(archive)) and 'cod_no' in header[1]
         }
-        consolidated_mis = 'legacy_cod_source' in header_columns
-        legacy_mis = archive_headers.keys() == LEGACY_COD_ARCHIVES or consolidated_mis
         rows = list(sheet.iter_rows(min_row=header_row, values_only=True))
+        status_column = header_columns.get('issued')
+        consolidated_mis = bool(status_column is not None and any(
+            norm(raw[status_column]) == 'archivedcompleted' for raw in rows[1:]))
+        legacy_mis = archive_headers.keys() == LEGACY_COD_ARCHIVES or consolidated_mis
         epoch = workbook.epoch
         mapping = {key: {'column': get_column_letter(index + 1), 'heading': text(rows[0][index])}
                    for key, index in header_columns.items()}
+        if consolidated_mis:
+            mapping['consolidated_mis'] = {'column': '', 'heading': 'Archived Completed status'}
         header_issues = []
         for area in sheet.merged_cells.ranges:
             if area.min_row <= header_row <= area.max_row and area.max_col > area.min_col:
@@ -383,7 +387,6 @@ def _read_batches(path):
     batches = []
     row_issues = []
     current = None
-    legacy_source_col = cols.get('legacy_cod_source')
     archived_block = False
     archived_rows = []
     summary_labels = {'total', 'subtotal', 'grandtotal', 'totalweight', 'totalweightkg', 'totalweightinkg'}
@@ -406,10 +409,9 @@ def _read_batches(path):
                 f'Excel row {excel_row} repeats the register headings. The row was ignored; other clients remain available.')
             continue
         case_id = read_cell_text('sn', raw[cols['sn']], excel_row)
-        if legacy_source_col is not None:
-            preautomation = norm(raw[legacy_source_col]) == 'completedcod'
-            if case_id or preautomation:
-                archived_block = preautomation
+        if case_id and any(text(raw[cols[key]]) for key in ('supplier', 'inward_date') if key in cols):
+            archived_block = ('issued' in cols
+                              and norm(raw[cols['issued']]) == 'archivedcompleted')
         if archived_block:
             current = None
             archived_rows.append(excel_row)
@@ -478,8 +480,8 @@ def _read_batches(path):
                 saved_issues.append(str(exc))
             current = {
                 "case_id": case_id,
-                "_legacy_never_share": (legacy_source_col is not None
-                                        and norm(raw[legacy_source_col]) == "codnevertobeshared"),
+                "_legacy_never_share": ('issued' in cols
+                                        and status_value(raw[cols['issued']]) == 'na'),
                 "source_row": excel_row,
                 "inward_date": excel_date(raw[cols["inward_date"]], epoch, parse_date),
                 "raw_inward_date": raw[cols["inward_date"]],

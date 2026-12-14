@@ -57,7 +57,7 @@ class RegisterLayoutTests(unittest.TestCase):
         with closing(load_workbook(BytesIO(prepared))) as output:
             self.assertEqual(output.sheetnames, ['Plant 1'])
             self.assertEqual(output.active['C2'].value, 'Archive Client')
-            self.assertEqual(output.active['T2'].value, 'Archived Completed')
+            self.assertEqual(output.active['R2'].value, 'Archived Completed')
             self.assertEqual(output.active['J2'].value, '=SUM(H2:H3)')
             self.assertTrue({'A2:A3', 'C2:C3'} <= {str(area) for area in output.active.merged_cells.ranges})
         with closing(load_workbook(source)) as blank_history:
@@ -125,17 +125,17 @@ class RegisterLayoutTests(unittest.TestCase):
         book = Workbook()
         sheet = book.active
         sheet.append(['SN', 'Inward Date', 'Supplier Name', 'Location', 'Item', 'Weight (KG)',
-                      'Form 6 No', 'Reference Number', 'Legacy COD Source', 'COD No',
-                      'COD Date', 'Certificate Issued', 'Total Weight in KG'])
+                      'Form 6 No', 'Reference Number', 'COD No', 'COD Date',
+                      'Certificate Issued', 'Total Weight in KG'])
         sheet.append([1, date(2026, 4, 1), 'Archived Company', 'Mumbai', 'PC', 3,
-                      'FORM-1', 'REF-1', 'Completed COD', '0240', None, 'Archived Completed'])
+                      'FORM-1', 'REF-1', '0240', None, 'Archived Completed'])
         sheet.append([None, None, None, None, 'PC accessories', 1])
-        sheet['M2'] = '=SUM(F2:F3)'
+        sheet['L2'] = '=SUM(F2:F3)'
         sheet.append([7, date(2026, 4, 4), 'Pending Company', 'Mumbai', 'PC', 4,
-                      'FORM-7', 'REF-7', 'Pending COD', None, None, 'Ready'])
-        sheet['M4'] = '=SUM(F4:F4)'
+                      'FORM-7', 'REF-7', None, None, 'Ready'])
+        sheet['L4'] = '=SUM(F4:F4)'
         sheet.append([8, date(2026, 4, 3), 'Skipped Company', 'Mumbai', 'PC', 5,
-                      None, None, 'COD never to be shared', None, None, 'N/A'])
+                      None, None, None, None, 'N/A'])
         stream = BytesIO()
         book.save(stream)
         book.close()
@@ -174,14 +174,14 @@ class RegisterLayoutTests(unittest.TestCase):
             with closing(Workbook()) as book:
                 sheet = book.active
                 sheet.append(['SN', 'Inward Date', 'Supplier Name', 'Location', 'Item', 'Weight (KG)',
-                              'Form 6 No', 'Reference Number', 'Legacy COD Source', 'Certificate Issued', 'Source SN'])
+                              'Form 6 No', 'Reference Number', 'Certificate Issued'])
                 sheet.append([1, '01.04.2026', 'Archived', 'Pune', 'PC', 3,
-                              None, None, 'Completed COD', 'Archived Completed', '001'])
+                              None, None, 'Archived Completed'])
                 sheet.append([236, '04.04.2026', 'Later', 'Pune', 'PC', 3,
-                              f'F-{plant}', 'REF', 'Pending COD', 'Ready', '83'])
+                              f'F-{plant}', 'REF', 'Ready'])
                 sheet.append([None, None, None, None, 'Cable', 2])
                 sheet.append([237 if plant == 1 else 'MIS-138', '03.04.2026', 'Earlier', 'Pune', 'PC', 2,
-                              None, None, 'COD never to be shared', 'N/A', '101'])
+                              None, None, 'N/A'])
                 book.save(path)
         for _ in range(2):
             report = {}
@@ -195,8 +195,8 @@ class RegisterLayoutTests(unittest.TestCase):
                 with closing(load_workbook(path)) as book:
                     sheet = book.active
                     self.assertEqual([sheet[f'A{i}'].value for i in range(2, 6)], [1, '1', '2', None])
-                    source_col = next(cell.column for cell in sheet[1] if cell.value == 'Source SN')
-                    self.assertEqual([sheet.cell(i, source_col).value for i in range(2, 5)], ['001', '101', '83'])
+                    self.assertNotIn('Source SN', [cell.value for cell in sheet[1]])
+                    self.assertNotIn('Legacy COD Source', [cell.value for cell in sheet[1]])
                     self.assertEqual(sheet['E5'].value, 'Cable')
         self.assertIsNone(latest_issuance(self.root, 'workbook', 'plant1', '1'))
 
