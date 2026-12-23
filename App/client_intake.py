@@ -261,7 +261,7 @@ def stage_new_client(session, raw, *, reserved_serials=(), recycling_needed=True
                                  'Choose a different Serial Number. Each inward in this plant needs its own number.')
         else:
             sequence = max([int(batch['case_id']) for batch in original
-                            if re.fullmatch(r'\d{1,12}', batch['case_id'])] or [0]) + 1
+                            if re.fullmatch(r'\d{1,12}', batch['case_id'])] + [len(original.archived_starts)]) + 1
             while str(sequence) in ids or sequence in reserved_serials:
                 sequence += 1
             case_id = str(sequence)

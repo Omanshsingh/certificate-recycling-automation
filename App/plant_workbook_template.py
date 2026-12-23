@@ -22,7 +22,7 @@ HEADERS = (
     "Weight Slip/Weight Scale", "COD No", "COD Date",
     "Certificate Issued",
 )
-WIDTHS = (8, 13, 22, 18, 19, 13, 15, 13, 14, 15, 16, 18, 26, 24, 24, 12, 13, 18)
+WIDTHS = (10, 13, 30, 20, 25, 13, 15, 13, 15, 16, 17, 24, 25, 25, 22, 13, 13, 24)
 
 
 def plant_workbook_bytes(plant: str) -> bytes:
@@ -39,7 +39,7 @@ def plant_workbook_bytes(plant: str) -> bytes:
     sheet.page_setup.fitToHeight = 0
     sheet.print_title_rows = "1:1"
     sheet.append(HEADERS)
-    sheet.row_dimensions[1].height = 78
+    sheet.row_dimensions[1].height = 48
 
     # Match the real plant register's turquoise header and crisp black grid.
     header_fill = PatternFill("solid", fgColor="FF4DD0E1")
@@ -74,7 +74,9 @@ def plant_workbook_bytes(plant: str) -> bytes:
             )
             if column in {2, 17}:
                 cell.number_format = "dd/mm/yy"
-            if column in {6, 7, 8, 10}:
+            if column in {1, 9, 11, 16}:
+                cell.number_format = "@"
+            if column in {7, 8, 10}:
                 cell.number_format = "0.00"
 
     status_validation = DataValidation(

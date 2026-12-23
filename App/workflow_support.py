@@ -286,7 +286,7 @@ class Report:
             "mode": self.mode,
             "observed_sources": self.observed_sources,
             "workbook_sources": self.workbook_sources,
-            "plant_serials_checked": True,
+            "plant_serials_checked": 2,
             "scan_complete": self.scan_complete,
             "created": self.created,
             "review": needs_review,

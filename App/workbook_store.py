@@ -218,9 +218,9 @@ def _inward_blocks(sheet, batches):
 
 
 def _register_layout_blocks(sheet, batches):
-    blocks = _inward_blocks(sheet, [batch for batch in batches if batch['source_sheet'] == sheet.title])
-    excluded = getattr(batches, 'archived_rows', ())
-    return [(first, next((row - 1 for row in excluded if first < row <= last), last)) for first, last in blocks]
+    records = [batch for batch in batches if batch['source_sheet'] == sheet.title]
+    records.extend({'source_row': row} for row in getattr(batches, 'archived_starts', ()))
+    return _inward_blocks(sheet, records)
 
 
 def _style_inward_dividers(sheet, blocks):
@@ -331,8 +331,52 @@ def _client_block_merges(sheet, blocks, columns, occupied_cells, unassigned_rows
     return removed, added
 
 
-def _register_border_styles(book, sheet, blocks, xml, styles_xml, unassigned_rows):
+def _consolidated_layout(book, sheet, xml, styles_xml):
+    """Use the same 18-column template for both generations of plant registers."""
+    from openpyxl.styles import Font, Border
+    from plant_workbook_template import WIDTHS
+    from register_presentation import _set_attribute, _alignment_style, DATE_FORMAT
+
+    styles_xml, date_id = _number_format_id(styles_xml, DATE_FORMAT)
+    formats = (49, date_id, 0, 0, 0, 0, 2, 2, 49, 2, 49, 0, 0, 0, 0, 49, date_id, 0)
+    fonts = [book._fonts.add(Font(name='Calibri', size=11, bold=bold, color='FF000000'))
+             for bold in (False, True)]
+    edge = Side(style='thin', color='FF000000')
+    header_border = book._borders.add(Border(left=edge, right=edge, top=edge, bottom=edge))
+    def format_cell(definition, column, header, prefix):
+        definition = _set_attribute(definition, 'numFmtId', 0 if header else formats[column - 1])
+        definition = _set_attribute(definition, 'fontId', fonts[header])
+        if header:
+            definition = _set_attribute(definition, 'borderId', header_border)
+        else:
+            definition = _set_attribute(definition, 'fillId', 0)
+        return _alignment_style(definition, prefix, top_left=True, wrap=True, disable_shrink=False)
+
+    def resize(match):
+        fragment = match.group()
+        attrs = _attributes(fragment)
+        first, last = int(attrs['min']), int(attrs['max'])
+        if last > len(WIDTHS):
+            return fragment
+        if len(set(WIDTHS[first-1:last])) == 1:
+            return _set_attribute(fragment, 'width', WIDTHS[first-1])
+        return ''.join(_set_attribute(_set_attribute(_set_attribute(fragment, 'min', i), 'max', i),
+                                      'width', WIDTHS[i-1]) for i in range(first, last+1))
+
+    xml = _element(xml, 'col').sub(resize, xml)
+    xml = _element(xml, 'sheetFormatPr').sub(lambda m: _set_attribute(m.group(), 'defaultRowHeight', 15), xml)
+    def size_header(match):
+        return _set_attribute(_set_attribute(match.group(), 'ht', 48), 'customHeight', 1)
+    xml = _element(xml, 'row').sub(size_header, xml, count=1)
+    return xml, styles_xml, format_cell
+
+
+def _register_border_styles(book, sheet, blocks, xml, styles_xml, unassigned_rows, *, consolidated=False):
+    from plant_workbook_template import HEADERS
     _, header, cols = select_register(book)
+    standard = consolidated and header == 1 and tuple(c.value for c in sheet[header]) == HEADERS
+    if standard:
+        xml, styles_xml, format_cell = _consolidated_layout(book, sheet, xml, styles_xml)
     line_columns = inward_row_columns(cols)
     occupied = _register_occupied_cells(sheet, xml)
     line_merges = {str(area) for area in sheet.merged_cells.ranges
@@ -345,8 +389,8 @@ def _register_border_styles(book, sheet, blocks, xml, styles_xml, unassigned_row
     removed, added = _client_block_merges(sheet, blocks, inward_client_columns(sheet, header, cols), occupied, unassigned_rows)
     xml = _patch_register_merges(xml, line_merges | removed, added)
     # openpyxl discards non-border formatting on merged placeholders when
-    # reading. Start from their original styles so a border repair cannot
-    # change fonts, fills, number formats, alignment or protection.
+    # reading. Start from their original styles. Only the standard consolidated
+    # template also normalizes the font, fill, number format and alignment.
     originals = {}
     for match in _element(xml, 'c').finditer(xml):
         attrs = _attributes(match.group())
@@ -359,24 +403,30 @@ def _register_border_styles(book, sheet, blocks, xml, styles_xml, unassigned_row
     original_count = len(definitions)
     known = {value: index for index, value in enumerate(definitions)}
     ids = {}
-    for first, last in blocks:
+    formatted = {}
+    for first, last in ([(header, header)] + blocks if standard else blocks):
         for row in sheet.iter_rows(min_row=first, max_row=last):
             for cell in row:
                 definition = definitions[originals.get(cell.coordinate, 0)]
-                # Clone the actual XML format, changing only borderId. Some
+                # Clone the actual XML format to update the border. Some
                 # Excel flags (e.g. applyNumberFormat) are lost on an openpyxl
                 # round trip even though its style objects appear identical.
                 if re.search(r'\bborderId=', definition):
                     definition = re.sub(r'\bborderId=(["\x27]).*?\1', f'borderId="{cell._style.borderId}"', definition, count=1)
                 else:
                     definition = re.sub(r'(<(?:[\w.-]+:)?xf)\b', rf'\1 borderId="{cell._style.borderId}"', definition, count=1)
+                if standard:
+                    key = (definition, cell.column, cell.row == header)
+                    if key not in formatted:
+                        formatted[key] = format_cell(*key, formats.group('p'))
+                    definition = formatted[key]
                 if definition not in known:
                     known[definition] = len(definitions)
                     definitions.append(definition)
                 ids[cell.coordinate] = known[definition]
     if len(definitions) == original_count:
         return ids, styles_xml, xml
-    emitted = sync_generated_styles(book, styles_xml)
+    emitted = sync_generated_styles(book, styles_xml, include_fonts=standard)
     emitted_formats = _element(emitted, 'cellXfs').search(emitted)
     block = formats.group()
     block = block[:block.rfind('</')] + ''.join(definitions[original_count:]) + block[block.rfind('</'):]
@@ -456,7 +506,8 @@ def repair_register_borders(data, *, book=None, batches=None):
             xml = archive.read(member).decode('utf-8')
             unassigned = {issue['row'] for issue in getattr(batches, 'row_issues', ())}
             style_ids, styles, unmerged = _register_border_styles(
-                book, sheet, blocks, xml, archive.read('xl/styles.xml').decode('utf-8'), unassigned)
+                book, sheet, blocks, xml, archive.read('xl/styles.xml').decode('utf-8'), unassigned,
+                consolidated=batches.consolidated_mis)
             patched = _patch_cell_styles(unmerged, style_ids)
             if patched == xml:
                 return data
@@ -511,6 +562,8 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
     """
     batches = read_batches(BytesIO(data))
     if not batches:
+        if batches.archived_starts:
+            return repair_register_borders(data, book=book, batches=batches)
         return data
     if batches.legacy_mis and not batches.consolidated_mis:
         # Keep the legacy MIS register in its Excel order alongside the source
@@ -630,7 +683,8 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
             unassigned = {issue['row'] for issue in getattr(batches, 'row_issues', ())}
             style_ids, styles, xml = _register_border_styles(
                 book, sheet, _register_layout_blocks(sheet, batches), xml,
-                archive.read('xl/styles.xml').decode('utf-8'), unassigned)
+                archive.read('xl/styles.xml').decode('utf-8'), unassigned,
+                consolidated=batches.consolidated_mis)
             xml = _patch_cell_styles(xml, style_ids)
             rows_section = _element(xml, 'sheetData').search(xml)
             rows = []
@@ -764,7 +818,7 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
             book.close()
 
 
-def sync_generated_styles(book, styles_xml, *, include_number_formats=False):
+def sync_generated_styles(book, styles_xml, *, include_number_formats=False, include_fonts=False):
     """Save styles synthesized when openpyxl reads merged border edges.
 
     Style IDs registered by Cell.style_id may exceed the original XLSX style
@@ -778,7 +832,10 @@ def sync_generated_styles(book, styles_xml, *, include_number_formats=False):
             attrs = _attributes(match.group())
             styles_xml, format_id = _number_format_id(styles_xml, attrs['formatCode'])
             format_ids[attrs['numFmtId']] = format_id
-    for section_name, child_name in (('borders', 'border'), ('cellXfs', 'xf')):
+    sections = [('borders', 'border'), ('cellXfs', 'xf')]
+    if include_fonts:
+        sections.insert(0, ('fonts', 'font'))
+    for section_name, child_name in sections:
         original = _element(styles_xml, section_name).search(styles_xml)
         emitted = _element(generated, section_name).search(generated)
         if original is None or emitted is None:

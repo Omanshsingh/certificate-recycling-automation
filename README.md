@@ -128,13 +128,17 @@ python .\App\prepare_legacy_cod.py --plant plant2 ".\Plant Workbooks\Pending COD
 
 The Plant 2 import keeps an exact copy of a completed inward in the archive only, even when it also appears on the pending tab. A matching SN alone does not establish a duplicate. Working totals use each inward's own material weights. Check differences against the original MIS before issuing. The original files are preserved.
 
-The worksheet keeps pre-automation completed entries visible in Excel with **Archived Completed** in the existing Certificate Issued field. The app recognizes that status and skips those rows for display, counts, reminders, COD numbering, and certificate creation. Pending rows and **N/A** rows form the working register. Each consolidated register starts at **1** in inward date order. Plant 1 and Plant 2 can both have SR 1. One inward takes one number regardless of its material count. Close Excel and refresh to correct older consolidated registers automatically. A backdated entry shifts later numbers in that plant only. In Settings, choose each new workbook for its matching plant and refresh. A single connected workbook is also supported. Review the **Alert** rows before issuing. Use the importer only for an initial conversion. Keep the working register for subsequent app updates.
+Each plant starts its own SR sequence at **1** with the first archived inward. Archived entries keep their Excel order. Working entries, including **N/A**, follow in inward date order and continue the same sequence. Each inward gets one SR and one client block across all its materials. Both plants use the same layout for archived and working entries.
+
+**Archived Completed** in the Certificate Issued column keeps pre-automation records in Excel only. The app excludes them from its working list, counts, reminders, COD numbering and certificate creation. A backdated entry shifts later working SRs in that plant only.
+
+Close Excel and refresh the updated app to correct earlier consolidated registers. In Settings, choose each workbook for its matching plant. A single connected workbook is also supported. Review the **Alert** rows before issuing. Use the importer only for an initial conversion. Keep the working register for subsequent app updates.
 
 Changing either workbook in **Settings** clears the previous list while the app reads the new files. At startup the app checks both the plant assignments and the contents of the files before displaying saved results. Replacing a file under the same name also triggers a fresh check. A missing file cannot supply rows from an earlier check. Switching files preserves old registers, certificates, issuance records and reserved COD numbers.
 
 To show only the two connected registers, close the app and set `"workbook_only": true` in the desktop's existing `settings.local.json`. Reopen the app and refresh. This hides standalone local records from the dashboard, history, analytics and reminders. Existing records and reserved COD numbers remain saved. Omit this option or set it to `false` to include standalone records again when both plants are connected.
 
-If the previous release removed Excel history, close the workbook and restore the historical display from the original MIS into a new copy of the working register. Select the restored copy in Settings. The command preserves working entries and their existing serial and COD numbers.
+If the previous release removed Excel history, close the workbook and restore the historical display from the original MIS into a new copy of the working register. Select the restored copy in Settings and refresh. The app updates working SRs and their links together, preserving COD numbers.
 
 ```powershell
 python .\App\prepare_legacy_cod.py --restore-excel-history ".\Plant Workbooks\Pending COD MIS - Plant 1.xlsx" ".\Plant Workbooks\Plant 1 COD Register - Consolidated.xlsx" ".\Plant Workbooks\Plant 1 COD Register - With History.xlsx"

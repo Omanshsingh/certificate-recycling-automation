@@ -52,7 +52,8 @@ class RegisterLayoutTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), original)
         batches = read_batches(BytesIO(prepared))
         self.assertEqual([(row['case_id'], row['issued'], row['reference']) for row in batches],
-                         [('1', 'N/A', ''), ('2', 'Ready', '2026040013')])
+                         [('2', 'N/A', ''), ('3', 'Ready', '2026040013')])
+        self.assertEqual(batches.archived_starts, {2: '1'})
         self.assertEqual(batches.archived_rows, [2, 3])
         with closing(load_workbook(BytesIO(prepared))) as output:
             self.assertEqual(output.sheetnames, ['Plant 1'])
@@ -95,7 +96,7 @@ class RegisterLayoutTests(unittest.TestCase):
         prepared = prepare_legacy_register(source, self.root, "plant2")
         self.assertEqual(source.read_bytes(), original)
         batches = read_batches(BytesIO(prepared))
-        self.assertEqual([row["case_id"] for row in batches], ["1", "2", "3"])
+        self.assertEqual([row["case_id"] for row in batches], ["2", "3", "4"])
         self.assertEqual([row["issued"] for row in batches], ["N/A", "Alert", "Alert"])
         self.assertEqual(batches.archived_rows, [2, 3])
         with closing(load_workbook(BytesIO(prepared))) as output:
@@ -103,9 +104,16 @@ class RegisterLayoutTests(unittest.TestCase):
             sheet = output.active
             self.assertEqual(sheet["J2"].value, "=SUM(H2:H3)")
             self.assertEqual(sheet["J4"].value, "=SUM(H4:H4)")
-            self.assertEqual(sheet["L4"].value, "b")
+            self.assertIsNone(sheet["L4"].value)
             self.assertEqual(sheet["J5"].value, "=SUM(H5:H6)")
-            self.assertEqual(sheet["M5"].value, future.title)
+            self.assertIsNone(sheet["M5"].value)
+            self.assertEqual(sheet["A2"].value, "1")
+            for col in 'ABCDIJKLMNOR':
+                self.assertIn(f'{col}2:{col}3', sheet.merged_cells)
+                self.assertIn(f'{col}5:{col}6', sheet.merged_cells)
+            for col in 'ABCDEFGHIJKLMNOPQR':
+                self.assertEqual(sheet[col+'2']._style, sheet[col+'5']._style)
+                self.assertEqual(sheet[col+'3']._style, sheet[col+'6']._style)
             self.assertIsNone(sheet["J7"].value)
             self.assertTrue({"A5:A6", "C5:C6"} <= {str(area) for area in sheet.merged_cells.ranges})
         register = self.root / "Plant 2.xlsx"
@@ -158,8 +166,8 @@ class RegisterLayoutTests(unittest.TestCase):
         with closing(load_workbook(BytesIO(ordered))) as reopened:
             self.assertEqual(reopened.active['A2'].value, 1)
             self.assertEqual(reopened.active['A4'].value, 8)
-            self.assertEqual(reopened.active['M2'].value, '=SUM(F2:F3)')
-            self.assertEqual(reopened.active['M5'].value, '=SUM(F5:F5)')
+            self.assertEqual(reopened.active['L2'].value, '=SUM(F2:F3)')
+            self.assertEqual(reopened.active['L5'].value, '=SUM(F5:F5)')
             self.assertEqual(reopened.active['E3'].value, 'PC accessories')
 
     def test_refresh_restarts_each_consolidated_plant_at_one_and_preserves_archive(self):
@@ -175,7 +183,7 @@ class RegisterLayoutTests(unittest.TestCase):
                 sheet = book.active
                 sheet.append(['SN', 'Inward Date', 'Supplier Name', 'Location', 'Item', 'Weight (KG)',
                               'Form 6 No', 'Reference Number', 'Certificate Issued'])
-                sheet.append([1, '01.04.2026', 'Archived', 'Pune', 'PC', 3,
+                sheet.append([236 if plant == 1 else None, '01.04.2026', 'Archived', 'Pune', 'PC', 3,
                               None, None, 'Archived Completed'])
                 sheet.append([236, '04.04.2026', 'Later', 'Pune', 'PC', 3,
                               f'F-{plant}', 'REF', 'Ready'])
@@ -190,15 +198,49 @@ class RegisterLayoutTests(unittest.TestCase):
             self.assertFalse(any(r.get('record_identity_conflict') for r in report['rows']))
             self.assertEqual([(r['plant'],r['sn'],r['supplier']) for r in report['rows']],
                 [(plant, sn, supplier) for plant in ('plant1','plant2')
-                 for sn, supplier in [('1','Earlier'),('2','Later')]])
+                 for sn, supplier in [('2','Earlier'),('3','Later')]])
             for path in paths:
                 with closing(load_workbook(path)) as book:
                     sheet = book.active
-                    self.assertEqual([sheet[f'A{i}'].value for i in range(2, 6)], [1, '1', '2', None])
+                    self.assertEqual([sheet[f'A{i}'].value for i in range(2, 6)], ['1', '2', '3', None])
                     self.assertNotIn('Source SN', [cell.value for cell in sheet[1]])
                     self.assertNotIn('Legacy COD Source', [cell.value for cell in sheet[1]])
                     self.assertEqual(sheet['E5'].value, 'Cable')
         self.assertIsNone(latest_issuance(self.root, 'workbook', 'plant1', '1'))
+
+    def test_archive_only_then_first_working_inward(self):
+        from plant_workbook_template import plant_workbook_bytes
+        from inward_serials import resequence_added_inward
+        from workflow_support import save_json
+        path = self.root / 'Plant 1.xlsx'
+        save_json(self.root / 'settings.local.json', {'workbook_paths': [str(path), '']})
+        with closing(load_workbook(BytesIO(plant_workbook_bytes('plant1')))) as book:
+            sheet = book.active
+            for row in (2, 4):
+                sheet[f'A{row}'] = 'MIS-138'
+                sheet[f'C{row}'] = 'Archive'
+                sheet[f'E{row}'] = 'Laptop'
+                sheet[f'R{row}'] = 'Archived Completed'
+            sheet['E3'] = 'Tablet'
+            book.save(path)
+        run([path, ''], self.root, check_only=True, progress=None)
+        data = path.read_bytes()
+        rows = read_batches(path)
+        self.assertFalse(rows)
+        self.assertEqual(rows.archived_starts, {2: '1', 4: '2'})
+        def add(data, supplier, day):
+            staged, added = stage_new_client(SimpleNamespace(data=data), {
+                'supplier': supplier, 'location': 'Pune', 'inward_date': f'2026-09-{day:02}',
+                'items': [{'item': 'Laptop', 'weight': 2}, {'item': 'Cable', 'weight': 1}]})
+            return resequence_added_inward(staged, added, data, root=self.root, plant='plant1', request_id=None)[0]
+        updated = add(add(data, 'Later', 8), 'Earlier', 4)
+        rows = read_batches(BytesIO(updated))
+        self.assertEqual(rows.archived_starts, {2: '1', 4: '2'})
+        self.assertEqual([(r['case_id'], r['supplier']) for r in rows], [('3', 'Earlier'), ('4', 'Later')])
+        with closing(load_workbook(BytesIO(updated))) as book:
+            for col in 'ABCDIJKLMNOR':
+                for first in (2, 5, 7):
+                    self.assertIn(f'{col}{first}:{col}{first+1}', book.active.merged_cells)
 
     def test_legacy_mis_refresh_leaves_original_historical_sheets_untouched(self):
         from datetime import date

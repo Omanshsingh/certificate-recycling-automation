@@ -290,12 +290,18 @@ class ParsedBatches(list):
     """Client rows plus non-client Excel row issues that must remain visible."""
 
     def __init__(self, batches=(), row_issues=(), *, legacy_mis=False,
-                 consolidated_mis=False, archived_rows=()):
+                 consolidated_mis=False, archived_rows=(), archived_starts=None):
         super().__init__(batches)
         self.row_issues = list(row_issues)
         self.legacy_mis = legacy_mis
         self.consolidated_mis = consolidated_mis
         self.archived_rows = list(archived_rows)
+        self.archived_starts = dict(archived_starts or {})
+
+    def serials_by_row(self):
+        """Count Excel inwards, including history, without exposing history as work."""
+        starts = [*self.archived_starts, *(row['source_row'] for row in self)]
+        return {row: str(i) for i, row in enumerate(sorted(starts), 1)}
 
 
 def cod_reservation_rows(parsed, plant):
@@ -389,6 +395,7 @@ def _read_batches(path):
     current = None
     archived_block = False
     archived_rows = []
+    archived_starts = {}
     summary_labels = {'total', 'subtotal', 'grandtotal', 'totalweight', 'totalweightkg', 'totalweightinkg'}
     header_signature = tuple(norm(value) for value in rows[0])
 
@@ -409,9 +416,11 @@ def _read_batches(path):
                 f'Excel row {excel_row} repeats the register headings. The row was ignored; other clients remain available.')
             continue
         case_id = read_cell_text('sn', raw[cols['sn']], excel_row)
-        if case_id and any(text(raw[cols[key]]) for key in ('supplier', 'inward_date') if key in cols):
-            archived_block = ('issued' in cols
-                              and norm(raw[cols['issued']]) == 'archivedcompleted')
+        if 'issued' in cols and norm(raw[cols['issued']]) == 'archivedcompleted':
+            archived_block = True
+            archived_starts[excel_row] = case_id
+        elif archived_block and any(text(raw[cols[key]]) for key in ('supplier', 'inward_date') if key in cols):
+            archived_block = False
         if archived_block:
             current = None
             archived_rows.append(excel_row)
@@ -690,7 +699,8 @@ def _read_batches(path):
             batch['issues'].append(issue)
             batch['blocking_issues'].append(issue)
     return ParsedBatches(batches, row_issues, legacy_mis=legacy_mis,
-                         consolidated_mis=consolidated_mis, archived_rows=archived_rows)
+                         consolidated_mis=consolidated_mis, archived_rows=archived_rows,
+                         archived_starts=archived_starts)
 
 
 def inward_details_complete(batch, as_of=None):

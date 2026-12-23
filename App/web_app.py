@@ -483,7 +483,7 @@ def configured_paths(settings=None, allow_unavailable=False):
 def workbook_report_matches(state, slots):
     """A plant number or filename alone cannot identify a previously checked file."""
     sources = state.get('workbook_sources')
-    if not sources or not state.get('plant_serials_checked'):
+    if not sources or state.get('plant_serials_checked') != 2:
         return False
     try:
         return sources == {f'plant{i}': [str(path), fingerprint(path)[0]]

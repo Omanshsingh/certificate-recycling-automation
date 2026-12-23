@@ -576,7 +576,24 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                         except Exception:
                             # Keep the saved workbook and let the normal
                             # row-level warning explain what still needs attention.
-                            pass
+                            continue
+                        # A history-only sheet has no working batch to trigger
+                        # the normal formatting pass below.
+                        if details is None and selected is None and selected_keys is None:
+                            try:
+                                parsed = read_batches(BytesIO(session.data))
+                                if not parsed and parsed.archived_starts and not parsed.row_issues:
+                                    from inward_serials import resequence_date_ordered_inwards
+                                    from workbook_store import repair_register_borders
+                                    from register_presentation import normalize_register_presentation
+                                    updated, _ = resequence_date_ordered_inwards(
+                                        session.data, session.data, root=root, plant=f'plant{index}')
+                                    updated = normalize_register_presentation(
+                                        repair_register_borders(updated), wrap_only=True, fit_register=True)
+                                    if updated != session.data:
+                                        session._persist(updated, exact=True)
+                            except (OSError, ValueError) as exc:
+                                report.maintenance_notes.append({'plant': f'plant{index}', 'detail': str(exc)})
                 batches = _read_sources(paths, sessions, report)
                 finish_stage('workbook_rows_and_serials')
                 if read_only_preflight:

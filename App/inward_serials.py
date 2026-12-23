@@ -83,7 +83,7 @@ def assign_missing_serial_numbers(data, *, root=None, plant=None):
         occupied = {str(batch['case_id']).strip().casefold() for batch in parsed if batch.get('case_id')}
         numeric = [int(batch['case_id']) for batch in parsed
                    if re.fullmatch(r'\d{1,12}', str(batch.get('case_id') or ''))]
-        sequence = max(numeric or [0]) + 1
+        sequence = max(numeric + [len(parsed.archived_starts)]) + 1
         merged = [area for area in sheet.merged_cells.ranges
                   if area.min_col <= sn_column <= area.max_col]
         assignments = []
@@ -178,10 +178,50 @@ def project_manual_sources(root, data):
     return data
 
 
+def _number_history(data, rows, expected):
+    """Patch history by row only. Its old SNs can overlap live receipt keys."""
+    from certificate_core import read_batches, select_register
+    from openpyxl.utils import get_column_letter
+    from register_reader import load_workbook
+    from register_presentation import _presentation_package
+    from workbook_store import _attributes, _element, _set_cell, _sheet_member
+
+    changes = {r: expected[r] for r, old in rows.archived_starts.items() if old != expected[r]}
+    if not changes:
+        return data
+    book = load_workbook(BytesIO(data), data_only=False)
+    try:
+        sheet, _, cols = select_register(book)
+        if externally_protected(sheet):
+            raise ValueError('Unprotect the sheet before changing its SNs.')
+        column = get_column_letter(cols['sn'] + 1)
+        def patch_row(match):
+            fragment = match.group()
+            row = int(_attributes(fragment)['r'])
+            if row not in changes:
+                return fragment
+            coordinate = f'{column}{row}'
+            if sheet[coordinate].data_type == 'f':
+                raise ValueError(f'Archived SN {coordinate} contains a formula. The workbook was kept.')
+            return _set_cell(fragment, coordinate, changes[row], 'inlineStr')
+
+        with ZipFile(BytesIO(data)) as archive:
+            member = _sheet_member(archive, sheet.title)
+            xml = archive.read(member).decode('utf-8')
+            xml = _element(xml, 'row').sub(patch_row, xml)
+            updated = _presentation_package(archive, {member: xml.encode('utf-8')})
+    finally:
+        book.close()
+    after = read_batches(BytesIO(updated))
+    if after.archived_starts != {r: expected[r] for r in rows.archived_starts} or after != rows:
+        raise ValueError('Archived SNs could not be verified. The workbook was kept.')
+    return updated
+
+
 def resequence_added_inward(data, added, original_data, *, root, plant, request_id, on_order_warning=None):
     """Insert an automatic numeric SN in date order, shifting following numeric SNs."""
     from certificate_core import read_batches, batch_content, select_register, text
-    from workbook_store import (_set_cell, _sheet_member, sort_register_by_inward_date,
+    from workbook_store import (_attributes, _element, _set_cell, _sheet_member, sort_register_by_inward_date,
                                 UnsupportedReorderError)
     from register_reader import load_workbook
     from openpyxl.utils import get_column_letter
@@ -219,13 +259,16 @@ def resequence_added_inward(data, added, original_data, *, root, plant, request_
                    and re.fullmatch(r'\d{1,12}', row['case_id'])]
     if before.consolidated_mis:
         numeric = [row for row in before if row['source_sheet'] == added['source_sheet']]
+        expected = before.serials_by_row()
+        data = _number_history(data, before, expected)
         first = 1
     else:
         first = min([int(row['case_id']) for row in old_numeric] or [1])
     renumber = {}
     for number, row in enumerate(numeric, first):
         old = row['case_id']
-        new = str(number) if before.consolidated_mis or not old.startswith('0') else str(number).zfill(len(old))
+        new = expected[row['source_row']] if before.consolidated_mis else (
+            str(number).zfill(len(old)) if old.startswith('0') else str(number))
         if new != old:
             renumber[old] = new
     final_sn = renumber.get(added['case_id'], added['case_id'])
@@ -310,6 +353,7 @@ def resequence_added_inward(data, added, original_data, *, root, plant, request_
         with ZipFile(BytesIO(data)) as archive:
             member = _sheet_member(archive, sheet.title)
             xml = archive.read(member).decode('utf-8')
+            edits = {}
             for row in numeric:
                 if row['case_id'] not in renumber:
                     continue
@@ -323,7 +367,17 @@ def resequence_added_inward(data, added, original_data, *, root, plant, request_
                             continue
                     if cell.data_type == 'f':
                         raise ValueError('An SN is calculated by an Excel formula. Enter plain SN values before adding a backdated entry.')
-                    xml = _set_cell(xml, f'{get_column_letter(cols["sn"] + 1)}{row_number}', renumber[row['case_id']], 'inlineStr')
+                    edits[row_number] = renumber[row['case_id']]
+            def patch_serial(match):
+                fragment = match.group()
+                row_number = int(_attributes(fragment)['r'])
+                if row_number not in edits:
+                    return fragment
+                return _set_cell(fragment, f'{get_column_letter(cols["sn"] + 1)}{row_number}',
+                                 edits.pop(row_number), 'inlineStr')
+            xml = _element(xml, 'row').sub(patch_serial, xml)
+            if edits:
+                raise ValueError('An Excel row was missing. The workbook was kept.')
             output = BytesIO()
             with ZipFile(output, 'w') as target:
                 target.comment = archive.comment
@@ -349,8 +403,9 @@ def resequence_date_ordered_inwards(data, original_data, *, root, plant):
     if rows.legacy_mis and not rows.consolidated_mis:
         return data, {}
     if rows.consolidated_mis:
-        if all(row['case_id'] == str(i) for i, row in enumerate(rows, 1)):
-            return data, {}
+        expected = rows.serials_by_row()
+        if all(row['case_id'] == expected[row['source_row']] for row in rows):
+            return _number_history(data, rows, expected), {}
         anchor = rows[0]
     else:
         numeric = [row for row in rows if re.fullmatch(r'\d{1,12}', row['case_id'])]
@@ -388,7 +443,7 @@ def resequence_removed_inwards(data, original_data, *, root, plant):
         saved[LINK_KEY] = links
         data = _replace_details(data, saved)
     if not remaining:
-        return data, {}
+        return _number_history(data, remaining, remaining.serials_by_row()), {}
     try:
         updated, _, changes = resequence_added_inward(
             data, remaining[0], original_data, root=root, plant=plant, request_id=None)

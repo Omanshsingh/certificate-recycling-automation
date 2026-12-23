@@ -10,7 +10,6 @@ from tempfile import NamedTemporaryFile
 
 from openpyxl.formatting.formatting import ConditionalFormattingList
 from openpyxl.formula.tokenizer import Tokenizer
-from openpyxl.styles import PatternFill
 from openpyxl.utils.cell import column_index_from_string, get_column_letter
 
 from app_paths import DATA_ROOT
@@ -108,7 +107,7 @@ def _block_signature(block):
                 except (KeyError, ValueError):
                     # An out-of-block formula is never evidence of a duplicate.
                     return (source.title, first)
-            elif target in (1, 9, 11, 18):
+            elif target in (1, 9, 11, OUTPUT_COLUMNS["cod_no"]):
                 value = _identity(cell)
             signature.append((rows[row], target, cell.data_type, value))
     return tuple(signature)
@@ -142,13 +141,13 @@ def _write_block(sheet, block, destination, styles, *, material_totals=False):
                     value = _mapped_formula(value, row_map, column_map)
                 except (KeyError, ValueError) as exc:
                     raise ValueError(f'Check the formula at "{source.title}" {cell.coordinate}. {exc}') from exc
-            elif new_col in (1, 9, 11, 18):
+            elif new_col in (1, 9, 11, OUTPUT_COLUMNS["cod_no"]):
                 value = _identity(cell)
-            elif new_col in (2, 19):
+            elif new_col in (2, OUTPUT_COLUMNS["cod_date"]):
                 value = parse_date(value) or value
             output = sheet.cell(new, new_col)
             output.value = value
-            if new_col in (2, 19) and parse_date(value):
+            if new_col in (2, OUTPUT_COLUMNS["cod_date"]) and parse_date(value):
                 output.number_format = "dd/mm/yy"
             if isinstance(value, str) and value.startswith("=") and cell.data_type != "f":
                 output.data_type = "s"
@@ -161,14 +160,10 @@ def _write_block(sheet, block, destination, styles, *, material_totals=False):
 
 
 def _write_excel_history(sheet, history, destination, styles):
-    for block in history:
+    for serial, block in enumerate(history, 1):
         last = _write_block(sheet, block, destination, styles) - 1
-        status = sheet.cell(destination, OUTPUT_COLUMNS['issued'], "Archived Completed")
-        status.fill = PatternFill("solid", fgColor="FFE4E7EB")
-        for column in (1, 2, 3, 4, 9, 10, 11, 12, 13, 14, 15, 16, 17, OUTPUT_COLUMNS['issued']):
-            if last > destination and all(sheet.cell(row, column).value is None
-                                          for row in range(destination + 1, last + 1)):
-                sheet.merge_cells(start_row=destination, end_row=last, start_column=column, end_column=column)
+        sheet.cell(destination, 1).value = str(serial)
+        sheet.cell(destination, OUTPUT_COLUMNS['issued']).value = "Archived Completed"
         destination = last + 1
     return destination
 
@@ -187,10 +182,6 @@ def prepare_legacy_register(source, root, plant="plant1"):
             cell = sheet.cell(1, index, heading)
             cell._style = sheet["A1"]._style
             sheet.column_dimensions[cell.column_letter].width = width
-        if plant == "plant2":
-            for letter, width in {"C": 32, "D": 23, "E": 32, "M": 30, "N": 36,
-                "O": 32, "P": 36, "R": 25}.items():
-                sheet.column_dimensions[letter].width = width
         template_styles = [sheet.cell(2, col)._style or sheet["A2"]._style
                            for col in range(1, len(REGISTER_FIELDS) + 1)]
         for validation in sheet.data_validations.dataValidation:
@@ -213,8 +204,7 @@ def prepare_legacy_register(source, root, plant="plant1"):
 
         destination = _write_excel_history(sheet, history, 2, template_styles)
         first_working = destination
-        # Working inwards take a place in this plant's new sequence.
-        for next_sn, block in enumerate(sorted(pending + skipped, key=date_key), 1):
+        for next_sn, block in enumerate(sorted(pending + skipped, key=date_key), len(history) + 1):
             source_sheet, _, _, first, _ = block
             following = _write_block(sheet, block, destination, template_styles,
                                      material_totals=plant == "plant2")
@@ -246,16 +236,14 @@ def prepare_legacy_register(source, root, plant="plant1"):
         output = BytesIO()
         book.save(output)
     result = repair_register_borders(output.getvalue())
-    if plant == "plant2":
-        from register_presentation import normalize_register_presentation
-        result = normalize_register_presentation(result, wrap_only=True, fit_register=True)
-    return result
+    from register_presentation import normalize_register_presentation
+    return normalize_register_presentation(result, fit_register=True)
 
 
 def restore_excel_history(data, original):
     """Copy the original completed rows into an existing working-only register."""
     before = read_batches(BytesIO(data))
-    if not before.consolidated_mis or before.archived_rows:
+    if before.archived_rows or before.legacy_mis:
         raise ValueError("Choose a prepared working-only register with its completed history removed.")
     headings = HEADERS
     with closing(load_workbook(BytesIO(data))) as book:
@@ -284,7 +272,8 @@ def restore_excel_history(data, original):
     if (len(after.archived_rows) != count or facts(before) != facts(after)
             or read_details(BytesIO(data)) != read_details(BytesIO(restored)) or before.row_issues or after.row_issues):
         raise ValueError("The working register could not be verified after restoring Excel history.")
-    return restored
+    # Refresh reconciles working IDs together with their local receipt links.
+    return repair_register_borders(restored)
 
 
 def main():

@@ -17,7 +17,7 @@ from openpyxl.utils.datetime import to_excel
 
 from register_protection import externally_protected
 from certificate_core import parse_date, read_batches, select_register
-from workbook_store import (_attributes, _date_style, _element, _ensure_status_validation, _inward_blocks,
+from workbook_store import (_attributes, _date_style, _element, _ensure_status_validation, _register_layout_blocks,
                             _patch_cell_styles, _set_cell, _sheet_member)
 
 DATE_FORMAT = 'dd/mm/yy'
@@ -227,7 +227,7 @@ def normalize_register_presentation(data, *, wrap_only=False, include_validation
         if fit_register or fit_one:
             batches = read_batches(BytesIO(data))
             records = [batch for batch in batches if batch['source_sheet'] == sheet.title]
-            blocks = _inward_blocks(sheet, records)
+            blocks = _register_layout_blocks(sheet, batches)
             if not fit_register:
                 fit_sheet, fit_case_id = fit_inward
                 matches = [batch['source_row'] for batch in records if fit_sheet == sheet.title
