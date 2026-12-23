@@ -121,10 +121,23 @@ class SettingsFeedbackTests(unittest.TestCase):
         scoped = web_app.workbook_display_scope(state, self.paths)
         self.assertEqual(scoped['certificate_inventory']['entries'], entries[:1])
 
+    def test_client_added_times_follow_the_active_workspace(self):
+        stamp = web_app.remember_workbook_added_at('plant1', '1', source_path=self.paths[0])
+        path = self.root / 'Data' / 'Client Added Times.json'
+        self.assertTrue(path.is_file())
+        saved = path.read_bytes()
+        with patch.object(web_app, 'ROOT', self.root / 'other'):
+            row = dict(source_kind='workbook', plant='plant1', sn='1', file=str(self.paths[0]))
+            web_app.attach_client_added_times([row], scan_complete=True)
+            self.assertEqual(row['added_at'], '')
+            self.assertTrue((web_app.ROOT / 'Data' / path.name).is_file())
+        self.assertEqual(saved, path.read_bytes())
+        web_app.attach_client_added_times([row], scan_complete=True)
+        self.assertEqual(row['added_at'], stamp)
+
     def test_switching_both_files_discards_memory_and_disk_snapshots(self):
         from tests.test_certificate_workflow import make_workbook
         self.enterContext(patch.object(web_app, 'RESULTS_PATH', self.root / 'Data/Reports/Latest Results.json'))
-        self.enterContext(patch.object(web_app, 'CLIENT_ADDED_TIMES_PATH', self.root / 'added.json'))
         self.enterContext(patch.object(web_app, 'WORKSPACE_STATE_CACHE', None))
         for index, path in enumerate(self.paths, 1):
             make_workbook(path, [{'sn': '1', 'supplier': f'Old {index}'}])

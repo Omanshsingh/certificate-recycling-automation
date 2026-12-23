@@ -241,6 +241,14 @@ class RegisterLayoutTests(unittest.TestCase):
             for col in 'ABCDIJKLMNOR':
                 for first in (2, 5, 7):
                     self.assertIn(f'{col}{first}:{col}{first+1}', book.active.merged_cells)
+            for col in 'PQ':
+                for first in (2, 5, 7):
+                    upper, lower = (book.active[f'{col}{row}'] for row in (first, first + 1))
+                    self.assertIsNone(upper.border.bottom.style)
+                    self.assertIsNone(lower.border.top.style)
+                    for cell in (upper, lower):
+                        self.assertEqual(cell.fill.patternType, 'solid')
+                        self.assertEqual(cell.fill.fgColor.rgb, 'FFFFFFFF')
 
     def test_legacy_mis_refresh_leaves_original_historical_sheets_untouched(self):
         from datetime import date

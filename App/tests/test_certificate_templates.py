@@ -705,15 +705,26 @@ class DraftWorkflowTests(TemporaryCertificateTest):
         self.assertEqual(drafts.manual_rows(self.root)[0]["certificate_date"], "2026-09-28")
         self.assertIn("28.09.2026", pdf_text(self.manual_pdf(corrected)))
 
-    def test_disconnected_source_requires_explicit_numbering_confirmation(self):
+    def test_single_connected_plant_uses_its_own_available_numbering_sources(self):
         settings_path = self.root / "settings.local.json"
         settings = json.loads(settings_path.read_text(encoding="utf-8"))
         settings["workbook_paths"][1] = ""
         save_json(settings_path, settings)
         result = self.generate()
+        self.assertFalse(result["requires_confirmation"])
+        self.assertEqual(result["created"], 1)
+        self.assertEqual(result["certificate_no"], "0011")
+
+    def test_no_connected_sources_require_explicit_numbering_confirmation(self):
+        settings_path = self.root / "settings.local.json"
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        settings["workbook_paths"] = ["", ""]
+        save_json(settings_path, settings)
+        result = self.generate(starting_cod="0011")
         self.assertTrue(result["requires_confirmation"])
         self.assertEqual(result["created"], 0)
         warnings = [warning for row in result["warnings"] for warning in row["warnings"]]
+        self.assertTrue(any("Plant 1 workbook is not connected" in warning for warning in warnings))
         self.assertTrue(any("Plant 2 workbook is not connected" in warning for warning in warnings))
         self.assertFalse((self.root / "Data" / "Custom Certificates.json").exists())
 
@@ -949,7 +960,7 @@ class WebGenerationTests(TemporaryCertificateTest):
         paths = [self.root / "dummy1.xlsx", self.root / "dummy2.xlsx"]
         results = self.root / "Data" / "Reports" / "Latest Results.json"
         manual_row = {"plant": "plant2", "sn": "MANUAL", "source_kind": "manual", "record_id": "manual-id"}
-        refreshed_row = {"plant": "plant1", "sn": "CLIENT", "source_kind": "workbook",
+        refreshed_row = {"plant": "plant1", "sn": "CLIENT", "source_kind": "workbook", "file": str(paths[0]),
                          "certificate_status": "ready", "outcome": "needs_review", "system_alert": True,
                          "warnings": [legitimate], "detail": legitimate}
         self.enterContext(patch.object(web_app, "ROOT", self.root))
@@ -963,17 +974,19 @@ class WebGenerationTests(TemporaryCertificateTest):
         def check_only_refresh(actual_paths, root, **options):
             self.assertEqual((actual_paths, root), (paths, self.root))
             self.assertTrue(options.get("check_only"), "Cached warning recovery must never issue a certificate")
-            save_json(results, {"rows": [refreshed_row], "scan_complete": True, "created": 0, "review": 1})
+            save_json(results, {"rows": [refreshed_row], "observed_sources": ["plant1", "plant2"],
+                                "scan_complete": True, "created": 0, "review": 1})
             return 0, 1, self.root
 
         for stale_warnings in ([obsolete], []):
             with self.subTest(warning_embedded_only_in_detail=not stale_warnings):
                 cached_row = dict(refreshed_row, warnings=stale_warnings, detail=f"Old check: {obsolete}")
-                save_json(results, {"rows": [cached_row], "scan_complete": True, "created": 0, "review": 1})
+                save_json(results, {"rows": [cached_row], "observed_sources": ["plant1", "plant2"],
+                                    "scan_complete": True, "created": 0, "review": 1})
                 with patch.object(web_app, "run", side_effect=check_only_refresh) as check:
                     state = web_app.workspace_state()
                 check.assert_called_once()
-                self.assertEqual(state["rows"], [refreshed_row, manual_row])
+                self.assertEqual(state["rows"], [dict(refreshed_row, added_at=""), dict(manual_row, added_at="")])
                 self.assertEqual((state["created"], state["review"]), (0, 1))
                 self.assertEqual(state["rows"][0]["outcome"], "needs_review")
                 self.assertTrue(state["rows"][0]["system_alert"])

@@ -3215,6 +3215,47 @@ function bothCertificatesUnchecked() {
     && !$('#destruction-needed').disabled && !$('#destruction-needed').checked;
 }
 
+function canRemoveDestructionRequest(inward, request) {
+  return Boolean(inward && request?.record_id && request.destruction_requested !== false
+    && !app.editor.identityIssue && !inward.hdd_cod_no && !certificateWasGenerated(request)
+    && !request.pdf_missing && !request.external_pdf && !request.pdf_relative_path
+    && (app.editor.template !== 'destruction' || app.editor.recordId === request.record_id));
+}
+
+async function removeDestructionRequest() {
+  const editor = app.editor;
+  const inward = editorInwardRow();
+  const request = editorDestructionRequest();
+  if (app.detailsBusy || app.generationBusy || app.destructionChoicePending
+      || !canRemoveDestructionRequest(inward, request)) return;
+  const linkedEditor = editor.template === 'destruction';
+  if (linkedEditor && editorDirty()) {
+    showDetailsError('Save or discard your HDD edits before removing this request.');
+    return;
+  }
+  const approved = await confirmAction({title:'Remove Data Destruction request?',
+    message:`Remove the pending HDD request for ${inward.supplier} from follow-up? Saved details will be kept if you add it again.`,
+    confirmLabel:'Remove request', cancelLabel:'Keep request'});
+  if (!approved || app.editor !== editor || !$('#details-modal').open || inward !== editorInwardRow()
+      || request !== editorDestructionRequest() || !canRemoveDestructionRequest(inward, request)) return;
+  setDetailsBusy(true);
+  $('#details-error').hidden = true;
+  try {
+    const link = request.destruction_source || request.raw_details.destruction_source;
+    await persistDestructionChoice({...link, plant:inward.plant}, false);
+    if (linkedEditor) {
+      clearWorkingDraft();
+      $('#details-modal').close();
+    } else {
+      updateDestructionChoice(detailsBody($('#details-form')));
+      if (editorDirty()) saveWorkingDraft();
+      else clearWorkingDraft();
+    }
+    toast('Data Destruction request removed. Saved details kept.');
+  } catch (error) { showDetailsError(error.message); }
+  finally { setDetailsBusy(false); }
+}
+
 function updateDestructionChoice(payload = null) {
   const editor = app.editor;
   const linkedRequestEditor = editor?.template === 'destruction' && Boolean(editor.destructionSource);
@@ -3222,11 +3263,12 @@ function updateDestructionChoice(payload = null) {
   const request = available ? editorDestructionRequest() : null;
   const requested = Boolean(request && request.destruction_requested !== false);
   const issued = Boolean(request && certificateWasGenerated(request));
-  $('#destruction-needed-card').hidden = !available || linkedRequestEditor;
+  $('#destruction-needed-card').hidden = !available || (linkedRequestEditor && !request);
   const checkbox = $('#destruction-needed');
   const existingRequest = requested || issued || linkedRequestEditor;
-  $('#destruction-request-toggle').hidden = linkedRequestEditor;
-  $('#destruction-issued-label').hidden = true;
+  $('#destruction-request-toggle').hidden = issued || linkedRequestEditor;
+  $('#destruction-issued-label').hidden = !issued && !linkedRequestEditor;
+  $('#destruction-issued-label').textContent = issued ? 'Data Destruction certificate' : 'Data Destruction request';
   $('#destruction-needed-label').textContent = issued ? 'Data Destruction certificate created'
     : requested ? 'Data Destruction request added' : 'Add Data Destruction certificate';
   // The server validates the live workbook identity when the user confirms.
@@ -3241,6 +3283,7 @@ function updateDestructionChoice(payload = null) {
     }
   }
   const inward = available ? editorInwardRow() : null;
+  $('#remove-destruction-request').hidden = !canRemoveDestructionRequest(inward, request);
   const primaryCard = $('#primary-certificate-needed-card');
   if (primaryCard) {
     const canRestorePrimary = inward && canSetPrimaryCertificateStatus(inward);
@@ -3262,7 +3305,7 @@ function updateDestructionChoice(payload = null) {
   }
   const companion = $('#open-companion-certificate');
   const companionFooter = $('#companion-certificate-footer');
-  const companionNeeded = linkedRequestEditor ? Boolean(inward && stateOf(inward) !== 'na') : requested || issued;
+  const companionNeeded = linkedRequestEditor ? Boolean(inward && stateOf(inward) !== 'na') : available;
   companionFooter.hidden = companion.hidden = !companionNeeded || !inward || Boolean(editor?.identityIssue);
   companion.textContent = linkedRequestEditor && inward
     ? `Open ${templateLabel(inward)}` : 'Open Data Destruction (HDD)';
@@ -3357,7 +3400,7 @@ function handleDestructionChoiceActivation() {
 
 function destructionRequestNeeded() {
   const request = editorDestructionRequest();
-  return request && certificateWasGenerated(request)
+  return request && (request.destruction_requested !== false || certificateWasGenerated(request))
     ? request.destruction_requested !== false : Boolean($('#destruction-needed').checked);
 }
 
@@ -4116,6 +4159,31 @@ async function openDetails(row = null, skipRecovery = false, startEditing = fals
   if (app.loadingWorkspace || app.generationBusy || app.backupBusy || app.completionBusy
       || app.settingsBusy || app.stopping) return;
   if ($('#details-modal').open || app.detailsBusy) return;
+  // The fast startup list can be displayed before the server has checked
+  // the register and returned a revision. Never edit against that snapshot.
+  if (app.state.startup_snapshot) {
+    app.detailsBusy = true;
+    try {
+      await app.startupCheck;
+      if (app.state.startup_snapshot) await refreshState();
+      if (app.state.startup_snapshot || !app.workspaceRevision) return;
+      if (row) {
+        const matches = app.state.rows.filter(current => isManual(row)
+          ? isManual(current) && row.record_id && current.record_id === row.record_id
+          : hasInward(current) && current.plant === row.plant && String(current.sn) === String(row.sn)
+            && current.file === row.file);
+        const current = matches[0];
+        // No edits have started yet. Use the checked status and PDF metadata,
+        // but never switch clients because a different inward reused the SR.
+        if (matches.length !== 1 || (!isManual(row) && (current.sheet !== row.sheet
+            || JSON.stringify(workbookRowPayload(current)) !== JSON.stringify(workbookRowPayload(row))))) {
+          toast('This entry changed during startup. Review the updated company list before opening it.', true);
+          return;
+        }
+        row = preferredCertificateRow(current);
+      }
+    } finally { app.detailsBusy = false; }
+  }
   if (showWorkingDraftRecovery && !skipRecovery && offerDraftRecovery(row, true, startEditing)) return;
   const sourceRow = row;
   const uploadRow = row?.uploaded_pdf_sha256 && row.pdf_relative_path ? row : null;
@@ -4809,6 +4877,7 @@ async function persistDestructionChoice(link, needed) {
   if (response.state) setState(response.state);
   editor.workspaceRevision = response.workspace_revision ?? app.workspaceRevision;
   editor.baseline.data_destruction_needed = needed;
+  editor.linkedRequestSnapshot = JSON.stringify(editorDestructionRequest() || null);
   return response;
 }
 
@@ -6257,6 +6326,7 @@ function wire() {
   // bubbling through the details form. Native click covers pointer and Space;
   // change remains a fallback, with the pending guard deduplicating both.
   $('#destruction-needed').addEventListener('click', handleDestructionChoiceActivation);
+  $('#remove-destruction-request').addEventListener('click', removeDestructionRequest);
   $('#destruction-needed').addEventListener('change', handleDestructionChoiceActivation);
   $('#primary-certificate-needed').addEventListener('change', changePrimaryCertificateNeeded);
   $('#excel-save-modal').addEventListener('close', () => { app.excelSavePayload = null; });
@@ -6473,7 +6543,7 @@ async function init() {
   }
   // Excel reconciliation can be slow (for example, while a workbook is open).
   // Do not make the first usable screen wait for that background check.
-  syncWorkbookChanges();
+  app.startupCheck = syncWorkbookChanges();
   window.setInterval(syncWorkbookChanges, 15000);
   pollReminderReview();
   window.setInterval(pollReminderReview, 2000);

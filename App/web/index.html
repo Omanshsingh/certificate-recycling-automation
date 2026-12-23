@@ -202,7 +202,10 @@
       <section class="destruction-choice" id="destruction-needed-card" aria-label="Data Destruction request" hidden>
         <label class="destruction-choice-label" id="destruction-request-toggle" for="destruction-needed"><input id="destruction-needed" name="data_destruction_needed" type="checkbox"><span><strong id="destruction-needed-label">Add Data Destruction certificate</strong></span></label>
         <strong id="destruction-issued-label" hidden>Data Destruction certificate</strong>
-        <div class="destruction-choice-footer"><p id="destruction-choice-status" role="status" aria-live="polite"></p></div>
+        <div class="destruction-choice-footer">
+          <p id="destruction-choice-status" role="status" aria-live="polite"></p>
+          <button type="button" class="button button-quiet" id="remove-destruction-request" hidden>Remove request</button>
+        </div>
       </section>
       <section class="destruction-choice" id="primary-certificate-needed-card" hidden>
         <label class="destruction-choice-label" id="primary-certificate-needed-toggle"><input id="primary-certificate-needed" type="checkbox"><span><strong id="primary-certificate-needed-label">Add Recycling certificate</strong></span></label>

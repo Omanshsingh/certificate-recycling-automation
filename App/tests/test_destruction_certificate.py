@@ -52,6 +52,31 @@ class DestructionTests(unittest.TestCase):
         self.assertFalse(row['certificate_no'])
         self.assertEqual(before, [path.read_bytes() for path in self.paths])
 
+    def test_connected_only_refresh_keeps_exact_hdd_request_and_excludes_reused_sr(self):
+        save_json(self.root / 'settings.local.json', {'workbook_paths':list(map(str, self.paths)), 'workbook_only':True})
+        self.enterContext(patch.object(web_app, 'ROOT', self.root))
+        self.enterContext(patch.object(web_app, 'RESULTS_PATH', self.root / 'Data/Reports/Latest Results.json'))
+        self.enterContext(patch.object(web_app, 'BACKUP_DIR', self.root / 'backups'))
+        write_register(self.paths[0], case_id='CLIENT1')
+        request = request_for_inward(self.root, 'plant1', 'CLIENT1')
+        request_for_inward(self.root, 'plant2', 'CLIENT2')
+
+        def visible_requests():
+            state = web_app.refresh(force=True)
+            self.assertTrue(state['scan_complete'])
+            state = web_app.workbook_display_scope(state, self.paths)
+            return [r['record_id'] for r in state['rows'] if r.get('source_kind') == 'manual']
+
+        # Switch Plant 2 to an unrelated register with the same SR but a different Form 6.
+        self.paths[1] = self.root / 'replacement.xlsx'
+        write_register(self.paths[1], case_id='CLIENT2')
+        save_json(self.root / 'settings.local.json', {'workbook_paths':list(map(str, self.paths)), 'workbook_only':True})
+        self.assertEqual(visible_requests(), [request])
+        request_for_inward(self.root, 'plant1', 'CLIENT1', needed=False)
+        self.assertEqual(visible_requests(), [])
+        self.assertEqual(request_for_inward(self.root, 'plant1', 'CLIENT1'), request)
+        self.assertEqual(visible_requests(), [request])
+
     def test_hdd_request_is_ready_after_its_required_details_are_saved(self):
         record_id = request_for_inward(self.root, 'plant1', 'CLIENT1')
         records = read_register(self.root)['records']

@@ -51,8 +51,14 @@ class HddWorkbookTests(unittest.TestCase):
         hdd = sheet.cell(3, cols['cod_no'] + 1)
         self.assertEqual(hdd.value, result['certificate_no'])
         self.assertEqual(sheet.cell(3, cols['cod_date'] + 1).number_format, 'dd/mm/yy')
-        self.assertEqual(hdd.border.top.style, 'thin')
-        self.assertEqual(hdd.border.bottom.style, 'medium')
+        for key in ('cod_no', 'cod_date'):
+            with self.subTest(column=key):
+                upper = sheet.cell(2, cols[key] + 1)
+                lower = sheet.cell(3, cols[key] + 1)
+                self.assertIsNone(upper.border.bottom.style)
+                self.assertIsNone(lower.border.top.style)
+                self.assertEqual(lower.border.bottom.style, 'medium')
+                self.assertEqual(lower.fill.patternType, upper.fill.patternType)
         self.assertEqual(sheet['A2'].alignment.vertical, 'top')
         book.close()
 

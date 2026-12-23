@@ -58,7 +58,6 @@ WEB_ROOT = Path(__file__).resolve().parent / "web"
 BACKUP_DIR = ROOT / "Data" / "Workbook Backups"
 RESULTS_PATH = ROOT / "Data" / "Reports" / "Latest Results.json"
 CERTIFICATE_TYPE_CHOICES_PATH = ROOT / 'Data' / 'Certificate Type Choices.json'
-CLIENT_ADDED_TIMES_PATH = ROOT / 'Data' / 'Client Added Times.json'
 SERVER: ThreadingHTTPServer | None = None
 OPERATION_LOCK = threading.RLock()
 PDF_RENDER_LOCK = threading.Lock()
@@ -81,9 +80,14 @@ def _added_time_key(plant, sn, source_path=''):
     return json.dumps([str(plant).strip().casefold(), str(sn).strip().casefold(), source_path], separators=(',', ':'))
 
 
+def _client_added_times_path():
+    # Follow the active workspace, including a disposable root used for checks.
+    return ROOT / 'Data' / 'Client Added Times.json'
+
+
 def _read_client_added_times():
     try:
-        value = json.loads(CLIENT_ADDED_TIMES_PATH.read_text(encoding='utf-8'))
+        value = json.loads(_client_added_times_path().read_text(encoding='utf-8'))
     except FileNotFoundError:
         value = {}
     except (OSError, ValueError):
@@ -107,7 +111,7 @@ def remember_workbook_added_at(plant, sn, stamp=None, source_path=''):
         value = existing or stamp or datetime.now().astimezone().isoformat(timespec='milliseconds')
         data['records'][key] = value
         try:
-            save_json(CLIENT_ADDED_TIMES_PATH, data)
+            save_json(_client_added_times_path(), data)
         except OSError:
             pass  # Sorting metadata must never block a successfully added client.
     return value
@@ -153,7 +157,7 @@ def attach_client_added_times(rows, *, scan_complete=False):
                 changed = True
         if changed:
             try:
-                save_json(CLIENT_ADDED_TIMES_PATH, data)
+                save_json(_client_added_times_path(), data)
             except OSError:
                 pass  # Keep the app usable if local sort metadata cannot be written.
     return rows
@@ -518,6 +522,31 @@ def waiting_for_workbooks():
             'awaiting_workbooks': True, 'certificate_inventory': {'entries': [], 'warnings': []}}
 
 
+def _connected_hdd_rows(workbook_rows, local_rows):
+    """Keep only HDD companions verified against a unique, visible inward."""
+    from hdd_workbook import linked_hdd_matches_workbook
+
+    inwards = {}
+    for row in workbook_rows:
+        if row.get('source_kind') != 'workbook' or not row.get('sn'):
+            continue
+        key = (row.get('plant'), str(row['sn']).strip().casefold())
+        if key in inwards or row.get('duplicate_serial_number') or row.get('record_identity_conflict'):
+            inwards[key] = None
+        else:
+            inwards[key] = row
+    for row in local_rows:
+        if (row.get('certificate_type') != 'destruction' or row.get('detached_inward')
+                or row.get('historical_archive') or row.get('destruction_requested') is False):
+            continue
+        link = row.get('destruction_source') or {}
+        if link.get('record_id') or link.get('plant') != row.get('plant'):
+            continue
+        source = inwards.get((link.get('plant'), str(link.get('case_id', '')).strip().casefold()))
+        if source and linked_hdd_matches_workbook(source, row.get('raw_details') or row):
+            yield row
+
+
 def workbook_display_scope(state, slots):
     connected = {f'plant{index}': path for index, path in enumerate(slots, 1) if path is not None}
     only = workbook_only_mode(load_settings(ROOT), slots)
@@ -538,6 +567,10 @@ def workbook_display_scope(state, slots):
         return resolved[source] == connected[row['plant']]
 
     rows = [row for row in state['rows'] if visible(row)]
+    if only:
+        local = [row for row in state['rows'] if row.get('source_kind') == 'manual']
+        if local:
+            rows.extend(_connected_hdd_rows(rows, local))
     scoped = dict(state, rows=rows)
     if len(rows) != len(state['rows']):
         scoped['review'] = sum(row.get('outcome') == 'needs_review' for row in rows)
@@ -939,7 +972,9 @@ def workspace_state(recheck_obsolete=True, inventory=None):
     history = workbook_history_scope(audit_records(ROOT), slots, workbook_rows)
     report['scan_complete'] = report.get('scan_complete') is True and set(
         report.get('observed_sources', ())) == set(connected)
-    local_rows = [] if workbook_only else manual_rows(ROOT, history=history)
+    local_rows = manual_rows(ROOT, history=history)
+    if workbook_only:
+        local_rows = list(_connected_hdd_rows(workbook_rows, local_rows))
     rows = current_pdf_rows(workbook_rows + local_rows, inventory=inventory, history=history)
     if recheck_obsolete and not refresh_pending:
         missing_pdf = any(not row.get('historical_archive')
@@ -2835,8 +2870,10 @@ class Handler(BaseHTTPRequestHandler):
                 inventory = scan_inventory(ROOT)
                 history = workbook_history_scope(audit_records(ROOT), slots, report['rows'])
                 rows = [row for row in report['rows'] if row.get('source_kind') != 'manual']
-                if not workbook_only_mode(load_settings(ROOT), slots):
-                    rows += manual_rows(ROOT)
+                local = manual_rows(ROOT)
+                if workbook_only_mode(load_settings(ROOT), slots):
+                    local = list(_connected_hdd_rows(rows, local))
+                rows += local
                 rows = project_linked_hdd_companies(current_pdf_rows(rows, inventory=inventory, history=history))
                 inventory = workbook_display_scope({'rows': rows, 'certificate_inventory': inventory},
                                                    slots)['certificate_inventory']
@@ -3005,7 +3042,12 @@ class Handler(BaseHTTPRequestHandler):
                 request = DASHBOARD_REVIEW.presence(body.get('client_id'), body.get('visible'), body.get('acknowledged'))
                 from preview_store import preview_presence
                 preview_presence(ROOT, body.get('client_id'), body.get('preview_session'))
-                self.send_json({'review_request':request, 'changed':False})
+                try:
+                    self.send_json({'review_request':request, 'changed':False})
+                except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                    # Reloading the tab cancels its heartbeat. There is no
+                    # remaining client to receive a second error response.
+                    self.close_connection = True
             elif parsed.path == '/api/dashboard-review':
                 result = DASHBOARD_REVIEW.status(body.get('request_id'), cancel=body.get('cancel') is True) if body.get('request_id') else DASHBOARD_REVIEW.request()
                 self.send_json({**result, 'changed':False})

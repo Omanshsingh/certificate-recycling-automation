@@ -256,7 +256,7 @@ test('Review upload uses the HDD request and replaces only its existing PDF once
   assert.deepEqual(replaced.replacement, {record_id:request.record_id, certificate_type:'destruction'});
 });
 
-test('New offers direct save actions and uploads with the details already entered', async () => {
+test('New saves to Excel first and reuses entered details for app-only preview and upload', async () => {
   const h = harness({fetch:async () => ({ok:true, json:async () => ({state:{rows:[]}, certificate_no:'0101'})})});
   const form = newEntry(h);
   const {form:upload, fields} = uploadForm(h);
@@ -280,26 +280,10 @@ test('New offers direct save actions and uploads with the details already entere
   assert.equal(h.controls.get('#editor-reference-field').parentElement, h.controls.get('#new-client-reference-slot'));
   assert.equal(h.controls.get('#add-new-inward').hidden, false);
   assert.equal(h.controls.get('#add-new-inward').textContent, 'Add to Plant 1 Excel');
-  assert.equal(openPreview.hidden, false);
+  assert.equal(openPreview.hidden, true);
   assert.equal(create.hidden, true);
   h.ui.schedulePreview();
-  assert.equal([...h.timers.values()].some(timer => timer.delay === 1000), false);
-  openPreview.dispatch('click');
-  assert.equal(preview.hidden, false);
-  assert.equal(h.controls.get('#material-options').parentElement, h.controls.get('#editor-material-slot'));
-  assert.equal(h.controls.get('#new-client-secondary-fields').hidden, true);
-  assert.equal(h.controls.get('#template-editor').parentElement, h.controls.get('#editor-template-slot'));
-  assert.equal(openPreview.hidden, true);
-  assert.equal(create.hidden, false);
-  assert.equal(create.textContent, 'Create PDF and save to Excel');
-  assert.equal(h.requests.length, 0);
-  assert.equal([...h.timers.values()].some(timer => timer.delay === 1000), true);
-  h.controls.get('#hide-new-preview').dispatch('click');
-  assert.equal(preview.hidden, true);
-  assert.equal(create.hidden, true);
-  assert.equal([...h.timers.values()].some(timer => timer.delay === 1000), false);
-  assert.equal(form.values.supplier, 'Typed client');
-  assert.equal(requestHdd.checked, true);
+  assert.equal(h.timers.has(h.ui.app.previewTimer), false);
   const button = h.controls.get('#upload-editor-certificate');
   assert.equal(button.hidden, true);
   button.dispatch('click');
@@ -309,7 +293,26 @@ test('New offers direct save actions and uploads with the details already entere
     form.dispatch('change', {target:{name:'source_kind', value}});
   };
   chooseDestination('manual');
+  assert.equal(h.controls.get('#add-new-inward').hidden, true);
+  assert.equal(openPreview.hidden, false);
   assert.equal(button.hidden, false);
+  openPreview.dispatch('click');
+  assert.equal(preview.hidden, false);
+  assert.equal(h.controls.get('#material-options').parentElement, h.controls.get('#editor-material-slot'));
+  assert.equal(h.controls.get('#new-client-secondary-fields').hidden, true);
+  assert.equal(h.controls.get('#template-editor').parentElement, h.controls.get('#editor-template-slot'));
+  assert.equal(openPreview.hidden, true);
+  assert.equal(create.hidden, false);
+  assert.equal(create.textContent, 'Create app-only PDF');
+  assert.equal(h.requests.length, 0);
+  const initialPreview = h.ui.app.previewTimer;
+  assert.equal(h.timers.get(initialPreview).delay, 0);
+  h.controls.get('#hide-new-preview').dispatch('click');
+  assert.equal(preview.hidden, true);
+  assert.equal(create.hidden, true);
+  assert.equal(h.timers.has(initialPreview), false);
+  assert.equal(form.values.supplier, 'Typed client');
+  assert.equal(requestHdd.checked, true);
   assert.equal(h.controls.get('#template-editor').parentElement, h.controls.get('#new-client-secondary-template-slot'));
   chooseDestination('workbook');
   assert.equal(button.hidden, true);
@@ -333,7 +336,7 @@ test('New offers direct save actions and uploads with the details already entere
   assert.equal(payload.details.location, 'Mumbai');
   assert.equal(payload.details.inward_date, '2026-05-01');
   assert.equal(payload.details.reference, 'TYPED-REF');
-  assert.equal(payload.details.form6, 'F6-27');
+  assert.equal(payload.details.form6, '', 'Medical uploads discard a stale Recycling Form 6');
   assert.equal(payload.details.certificate_weight, '48');
   assert.equal(payload.details.certificate_fields.model_name, 'Scanner');
   assert.equal(payload.details.cod_date, '05/11/26');
@@ -460,11 +463,11 @@ test('Several warning messages for one certificate never appear as several certi
   assert.match(h.controls.get('#warning-description').textContent,/this certificate/);
   assert.doesNotMatch(h.controls.get('#warning-description').textContent,/2 certificates/);
 });
-test('Generation offers Yes and No even when there are no warnings', () => {
+test('Generation still offers a way back without creating a PDF when there are no warnings', () => {
   const h = harness();
   h.ui.showWarnings([], {payload:{details:{supplier:'Sample company'}}, fromDetails:true});
   assert.equal(h.controls.get('#confirm-warnings').textContent, 'Yes, create');
-  assert.equal(h.controls.get('#warning-go-back').textContent, 'No, go back');
+  assert.equal(h.controls.get('#warning-go-back').textContent, 'Go back');
   h.ui.returnFromWarnings();
   assert.equal(h.requests.length, 0);
 });
@@ -1372,11 +1375,11 @@ test('Linked HDD and its saved PDF open the same inward in Excel without guessin
   h.ui.app.state.rows.push({...inward,sn:'13',row:6});assert.equal(h.ui.excelTarget(hdd),null);
 });
 test('Clean numeric displays preserve untouched precision in the generation payload', () => {
-  const {ui} = harness();
-  ui.app.editor = {template:'standard', fields:{standard:{}}, touched:new Set(), rawNumeric:{weight:'100.19999999999999'}, sourceSn:'1001', sourcePlant:'plant1'};
-  const form = {values:{weight:'100.2',case_id:'1001',edit_scope:'certificate_only'}, elements:{namedItem:name => ({value:{plant:'plant1',source_kind:'workbook'}[name]})}};
+  const h = harness(), {ui} = h, form = editing(h);
+  assert.equal(form.values.weight,'100.2');
   const original = ui.detailsBody(form);
   assert.equal(original.details.weight,'100.19999999999999');
+  assert.equal(original.details.items[0].weight,original.details.weight);
   assert.equal(original.plant,'plant1');
   assert.equal(original.edit_scope,'certificate_only');
   assert.equal(original.source_sn,'1001');
@@ -2339,10 +2342,12 @@ test('Certificate footer offers Save to Excel before creating a PDF', () => {
   const html = fs.readFileSync(path.join(__dirname,'../web/index.html'),'utf8');
   const editor = html.slice(html.indexOf('id="details-modal"'),html.indexOf('id="excel-save-modal"'));
   const footer = editor.slice(editor.lastIndexOf('<div class="modal-footer">'));
-  assert.match(footer,/id="replace-uploaded-pdf" hidden>Replace PDF/);
+  assert.match(editor,/id="upload-editor-certificate"[^>]*aria-controls="upload-certificate-modal"[^>]*hidden>/);
   assert.match(footer,/id="save-inward-details" hidden>Save to Excel/);
   assert.match(footer,/>Cancel<\/button>/); assert.match(footer,/id="save-details">Create PDF/);
-  assert.match(editor,/<details[^>]*id="draft-options"[\s\S]*?id="keep-working-draft"[\s\S]*?id="save-draft"/);
+  assert.match(footer,/id="save-draft" hidden>Save for later/);
+  assert.match(footer,/id="keep-working-draft" hidden>Retry saving edits/);
+  assert.ok(footer.indexOf('id="save-inward-details"') < footer.indexOf('id="save-details"'));
   assert.match(editor,/<form[^>]*novalidate/);
 });
 
@@ -2353,7 +2358,7 @@ test('All statuses and Details to finish are visible peers without a status drop
   assert.match(html,/id="record-followup-filter"/);
   const bar=html.slice(html.indexOf('id="status-filters"'),html.indexOf('id="status-filter"'));
   assert.match(bar,/data-quick-status="details_to_finish"/);
-  assert.deepEqual(statusChoices,['generated','generated_manual','completed','blank','na']);
+  assert.deepEqual(statusChoices,['generated','generated_manual','completed','blank','na','excel_changed']);
   assert.match(html,/<input type="hidden" id="status-filter" value="all">/);
   assert.doesNotMatch(html,/<select[^>]*id="status-filter"/);
   assert.equal((html.match(/data-quick-status="all"/g)||[]).length,1);
@@ -3014,7 +3019,7 @@ test('Automatic previews debounce edits and issue only a read-only preview reque
   h.ui.schedulePreview(); const old = h.ui.app.previewTimer;
   form.values.supplier = 'Latest company'; h.ui.invalidatePreview(); h.ui.schedulePreview();
   assert.equal(h.timers.has(old),false);
-  const timer = h.timers.get(h.ui.app.previewTimer); assert.equal(timer.delay,1000);
+  const timer = h.timers.get(h.ui.app.previewTimer); assert.equal(timer.delay,500);
   await timer.fn();
   assert.equal(h.requests.length,1); assert.equal(h.requests[0].endpoint,'/api/preview');
   assert.equal(h.requests[0].payload.details.supplier,'Latest company');
@@ -3250,11 +3255,15 @@ test('Settings partial success is not presented as total success and remains ope
   assert.equal(h.ui.app.settingsBusy,false); assert.equal(form.inert,false);
 });
 
-test('Invalid Settings reveal required paths and do not send a request', async () => {
+test('Invalid Settings reveal the invalid reminder time and do not send a request', async () => {
   const h = harness(); const form = configuredSettings(h); let reported = false;
+  const time = h.settingsInputs.reminder_time;
+  assert.equal(time.closest('.field').hidden,true);
+  time.value = '';
+  time.validity = {valid:false};
   form.checkValidity = () => false; form.reportValidity = () => {reported = true;};
   await h.ui.saveSettings({preventDefault(){},currentTarget:form});
-  assert.equal(h.controls.get('#settings-paths').open,true); assert.equal(reported,true); assert.equal(h.requests.length,0);
+  assert.equal(time.closest('.field').hidden,false); assert.equal(reported,true); assert.equal(h.requests.length,0);
 });
 
 test('Cancel Settings asks Yes/No only for changed preferences', async () => {
@@ -3868,20 +3877,27 @@ test('Saving an HDD request clears its finished draft and preserves any other un
   }
 });
 
-test('A saved HDD request stays editable and unticking saves removal without changing Excel', async () => {
-  const h=harness({fetch:async()=>({ok:true,json:async()=>({state:{rows:[]},workspace_revision:'removed'})})});
+test('Removing a pending HDD request requires confirmation and leaves the inward open', async () => {
+  const h=harness({fetch:async()=>({ok:true,json:async()=>({state:{rows:[linkedBase]},workspace_revision:'removed'})})});
   const form=editing(h);h.ui.app.editor.existing=true;h.ui.app.editor.issuedCertificate=true;
   const request={source_kind:'manual',record_id:'request',certificate_type:'destruction',certificate_status:'ready',
     destruction_source:{plant:'plant1',case_id:'1001'}};
-  h.ui.app.state.rows=[request];h.ui.updateDestructionChoice();
-  const checkbox=h.controls.get('#destruction-needed');assert.equal(checkbox.disabled,false);assert.equal(checkbox.checked,true);
-  h.ui.app.editor.baseline=h.ui.detailsBody(form);checkbox.checked=false;
-  h.ui.updateDestructionChoice(h.ui.detailsBody(form));assert.equal(checkbox.checked,false);
-  assert.equal(h.controls.get('#save-inward-details').hidden,false);
-  assert.equal(h.controls.get('#save-inward-details').textContent,'Save request');
+  h.ui.wire();h.ui.app.state.rows=[linkedBase,request];h.ui.updateDestructionChoice();
+  const checkbox=h.controls.get('#destruction-needed');assert.equal(checkbox.disabled,true);assert.equal(checkbox.checked,true);
+  h.ui.app.editor.baseline=h.ui.detailsBody(form);
+  const remove=h.controls.get('#remove-destruction-request');
+  assert.equal(remove.hidden,false);
+  remove.dispatch('click');
+  assert.equal(h.controls.get('#action-confirmation-modal').open,true);
+  assert.equal(h.requests.length,0);
+  h.ui.settleActionConfirmation(false);await settleSwitch();
+  assert.equal(h.requests.length,0);assert.equal(checkbox.checked,true);
   vm.runInContext('setState=state=>{app.state=state;};',h.context);
-  await h.ui.saveInwardDetails();
-  assert.equal(h.requests[0].endpoint,'/api/destruction/request');assert.equal(h.requests[0].payload.needed,false);
+  remove.dispatch('click');h.ui.settleActionConfirmation(true);await settleSwitch();
+  assert.equal(h.requests.length,1);assert.equal(h.requests[0].endpoint,'/api/destruction/request');
+  assert.deepEqual(h.requests[0].payload,{plant:'plant1',sn:'1001',expected_revision:'revision-1',needed:false});
+  assert.equal(h.controls.get('#details-modal').open,true);
+  assert.equal(remove.hidden,true);assert.equal(checkbox.checked,false);assert.equal(checkbox.disabled,false);
   assert.equal(h.ui.editorDirty(),false);assert.equal(h.ui.app.editor.workspaceRevision,'removed');
 });
 
@@ -3889,28 +3905,29 @@ test('The linked HDD editor shows removal for an unissued request', async () => 
   const link={plant:'plant1',case_id:'1001'};
   const request={source_kind:'manual',record_id:'request',certificate_type:'destruction',certificate_status:'draft',
     destruction_requested:true,destruction_source:link};
-  const h=harness({fetch:async()=>({ok:true,json:async()=>({state:{rows:[{...request,destruction_requested:false}]},workspace_revision:'removed'})})});
+  const h=harness({fetch:async()=>({ok:true,json:async()=>({state:{rows:[linkedBase]},workspace_revision:'removed'})})});
   const form=editing(h);
   Object.assign(h.ui.app.editor,{existing:true,template:'destruction',sourceSn:null,sourcePlant:'plant1',destructionSource:link,
     recordId:'request',issuedCertificate:false,fields:{destruction:{}}});
   form.values.source_kind='manual';form.values.certificate_type='destruction';
-  h.ui.app.state.rows=[request];h.ui.updateDestructionChoice();
-  const checkbox=h.controls.get('#destruction-needed');
+  h.ui.wire();h.ui.app.state.rows=[linkedBase,request];h.ui.updateDestructionChoice();
+  const remove=h.controls.get('#remove-destruction-request');
   assert.equal(h.controls.get('#destruction-needed-card').hidden,false);
-  assert.equal(h.controls.get('#destruction-needed-label').textContent,'Keep this Data Destruction request active');
-  assert.equal(checkbox.checked,true);assert.equal(checkbox.disabled,false);
+  assert.equal(remove.hidden,false);
   h.ui.app.editor.baseline=h.ui.detailsBody(form);
-  checkbox.checked=false;await h.ui.changeDestructionChoice();
-  h.ui.updateDestructionChoice(h.ui.detailsBody(form));
-  assert.equal(h.controls.get('#save-inward-details').hidden,false);
-  assert.equal(h.controls.get('#save-inward-details').textContent,'Save request');
-  assert.match(h.controls.get('#destruction-choice-status').textContent,/Save to remove this request/);
+  form.values.supplier='Unsaved edit';
+  remove.dispatch('click');await settleSwitch();
+  assert.match(h.controls.get('#details-error').textContent,/Save or discard/);
+  assert.equal(h.requests.length,0);
+  form.values.supplier='Acme';
   vm.runInContext('setState=state=>{app.state=state;};',h.context);
-  await h.ui.saveInwardDetails();
+  remove.dispatch('click');
+  assert.match(h.controls.get('#action-confirmation-message').textContent,/Saved details will be kept/);
+  h.controls.get('#confirm-action').dispatch('click');await settleSwitch();
+  assert.equal(h.requests.length,1);
   assert.equal(h.requests[0].endpoint,'/api/destruction/request');
   assert.deepEqual(h.requests[0].payload,{plant:'plant1',sn:'1001',expected_revision:'revision-1',needed:false});
-  assert.equal(h.ui.editorDirty(),false);
-  assert.equal(h.controls.get('#save-inward-details').hidden,true);
+  assert.equal(h.controls.get('#details-modal').open,false);
   assert.equal(h.ui.app.editor.workspaceRevision,'removed');
 });
 
@@ -3918,7 +3935,7 @@ test('An issued HDD shows its status and cannot be removed from either editor', 
   const h=harness(),form=editing(h);h.ui.app.editor.existing=true;
   const request={source_kind:'manual',record_id:'request',certificate_type:'destruction',certificate_status:'generated_manual',
     has_issued_certificate:true,pdf_filename:'HDD.pdf',destruction_source:{plant:'plant1',case_id:'1001'}};
-  h.ui.app.state.rows=[request];
+  h.ui.wire();h.ui.app.state.rows=[linkedBase,request];
   const checkbox=h.controls.get('#destruction-needed');
   for (const kind of ['standard','destruction']) {
     if (kind === 'destruction') {
@@ -3926,6 +3943,10 @@ test('An issued HDD shows its status and cannot be removed from either editor', 
       form.values.source_kind='manual';form.values.certificate_type=kind;
     }
     h.ui.updateDestructionChoice();
+    assert.equal(h.controls.get('#destruction-needed-card').hidden,false);
+    assert.equal(h.controls.get('#remove-destruction-request').hidden,true);
+    h.controls.get('#remove-destruction-request').dispatch('click');
+    assert.equal(Boolean(h.controls.get('#action-confirmation-modal').open),false);
     assert.equal(h.controls.get('#destruction-request-toggle').hidden,true);
     assert.equal(h.controls.get('#destruction-issued-label').hidden,false);
     assert.equal(h.controls.get('#destruction-choice-status').textContent,'PDF ready to send.');
@@ -4381,6 +4402,7 @@ test('A local certificate retained after Excel deletion can add its own HDD requ
   const hdd={...linkedHdd,destruction_source:{plant:'plant1',case_id:'1001',record_id:base.record_id}};
   const h=harness({fetch:async()=>({ok:true,json:async()=>({record_id:hdd.record_id,state:{rows:[base,hdd]}})})});
   const form=linkedEditor(h,[base]);
+  h.ui.wire();
   vm.runInContext('setState=state=>{app.state=state;};',h.context);
   Object.assign(h.ui.app.editor,{sourceSn:null,localInwardId:base.record_id,recordId:base.record_id,template:'siemens',fields:{siemens:{}}});
   form.values.source_kind='manual';form.values.certificate_type='siemens';h.ui.app.editor.baseline=h.ui.detailsBody(form);
@@ -4451,9 +4473,8 @@ test('Canceling a switch preserves unsaved edits and the current dropdown; disca
   h.ui.finishDraftClose(false);await settleSwitch();
   assert.equal(h.context.opened.length,0);assert.equal(form.values.supplier,'Unsaved company');
   h.ui.switchLinkedCertificate('destruction');h.ui.finishDraftClose(true);await settleSwitch();
-  assert.equal(h.controls.get('#action-confirmation-modal').open,true);
-  assert.equal(h.requests.length,0);
-  h.controls.get('#confirm-action').dispatch('click');await settleSwitch();
+  assert.equal(Boolean(h.controls.get('#action-confirmation-modal').open),false);
+  assert.equal(h.context.opened.length,1);
   assert.equal(h.context.opened[0],linkedHdd);assert.equal(h.requests.length,0);
 });
 
@@ -4461,6 +4482,7 @@ test('HDD can open before Recycling is issued or the HDD checkbox is selected', 
   let finish;
   const inward={...linkedBase,cod_no:'',certificate_status:'alert'};
   const h=harness({fetch:()=>new Promise(resolve=>{finish=resolve;})});linkedEditor(h,[inward]);
+  h.ui.wire();
   vm.runInContext('setState=state=>{app.state=state;};',h.context);
   h.ui.updateDestructionChoice();
   assert.equal(h.controls.get('#open-companion-certificate').hidden,false);
@@ -4481,6 +4503,13 @@ test('HDD can open before Recycling is issued or the HDD checkbox is selected', 
 
 test('A failed HDD request keeps the original editor open and shows the error', async () => {
   const h=harness({fetch:async()=>({ok:false,status:409,json:async()=>({error:'Excel has changed.'})})});linkedEditor(h,[linkedBase]);
+  h.ui.wire();
+  h.ui.switchLinkedCertificate('destruction');await settleSwitch();
+  assert.equal(h.controls.get('#action-confirmation-modal').open,true);
+  assert.equal(h.requests.length,0);
+  h.closeButtons.find(button=>button.dataset.close==='action-confirmation-modal').dispatch('click');await settleSwitch();
+  assert.equal(h.requests.length,0);
+  assert.equal(h.ui.app.switchingCertificate,false);
   h.ui.switchLinkedCertificate('destruction');await settleSwitch();
   assert.equal(h.requests.length,0);
   h.controls.get('#confirm-action').dispatch('click');await settleSwitch();
@@ -4508,6 +4537,35 @@ test('The linked HDD selector allows its base type; standalone HDD remains fixed
     h.ui.renderTemplateEditor();assert.equal(select.disabled,!linked);
     assert.equal(select.options[1].disabled,false);assert.equal(select.options[1].hidden,false);
     if(linked) {assert.equal(select.options[0].disabled,false);assert.equal(select.options[2].disabled,true);}
+  }
+});
+
+test('Opening during startup waits for checked rows and never follows a reused SR', async () => {
+  const original = {...linkedBase, file:'Plant1.xlsx', sheet:'Inward'};
+  for (const change of [{has_issued_certificate:true}, {supplier:'Replacement client'}, {file:'Another.xlsx'}]) {
+    const current = {...original, ...change};
+    const h = harness();
+    editing(h);
+    h.controls.get('#details-modal').open = false;
+    h.ui.app.state = {rows:[original], startup_snapshot:true, scan_complete:false};
+    vm.runInContext('updateSourceControls=()=>{}; renderTemplateEditor=()=>{}; previewDetails=async()=>{};',h.context);
+    let checked;
+    h.ui.app.startupCheck = new Promise(resolve => { checked = resolve; });
+    const opening = h.ui.openDetails(original, true, true);
+    assert.equal(h.controls.get('#details-modal').open, false);
+    h.ui.setState({rows:[current],scan_complete:true,workspace_revision:'checked'});
+    checked();
+    await opening;
+    assert.equal(h.ui.app.detailsBusy, false);
+    if (change.has_issued_certificate) {
+      assert.equal(h.controls.get('#details-modal').open, true);
+      assert.equal(h.ui.app.editor.workspaceRevision, 'checked');
+      assert.equal(h.ui.app.editor.sourceRow, current);
+    } else {
+      assert.equal(h.controls.get('#details-modal').open, false);
+      assert.match(h.controls.get('#toast-message').textContent,/changed during startup/);
+    }
+    assert.equal(h.requests.length, 0);
   }
 });
 
@@ -4546,7 +4604,9 @@ test('Review & edit directly edits uploaded records and keeps the saved PDF prev
     await h.ui.openDetails(row);
     assert.equal(h.controls.get('#excel-detail-fields').hidden, false);
     assert.equal(h.controls.get('#edit-pdf-details').hidden, true);
-    assert.equal(h.controls.get('#replace-uploaded-pdf').hidden, false);
+    const replace = h.controls.get('#upload-editor-certificate');
+    assert.equal(replace.hidden, false);
+    assert.equal(replace.textContent, 'Replace PDF');
     assert.equal(h.controls.get('#save-details').textContent, 'Save details');
     assert.equal(form.elements.namedItem('supplier').readOnly, false);
     const preview = h.controls.get('#preview-image').src;
@@ -4589,7 +4649,7 @@ test('App-only Data Destruction previews without a plant or material weight', as
   assert.equal(plant.closest().hidden, true);
   assert.doesNotMatch(h.controls.get('#details-description').textContent, /local-id/);
   h.ui.schedulePreview();
-  const timer = [...h.timers.values()].find(timer => timer.delay === 1000);
+  const timer = h.timers.get(h.ui.app.previewTimer);
   assert(timer); await timer.fn();
   assert.equal(vm.runInContext('destructionPreviewCount',h.context),1);
 });
