@@ -589,7 +589,7 @@ test('An inline inward save failure keeps the entered fields and error in Review
   await h.ui.saveInwardDetails();await h.ui.saveExcelChoice(true);
   assert.equal(form.values.comments,'Keep my text');
   assert.equal(h.controls.get('#details-modal').open,true);
-  assert.match(text(h.controls.get('#details-error')),/Excel file is in use.*Save and close it in Excel/);
+  assert.match(text(h.controls.get('#details-error')),/Excel file is in use.*Excel prompt or cell edit.*retry/);
 });
 
 function removalHarness(fail = false) {
@@ -937,7 +937,7 @@ test('Locked files, future dates and ambiguous totals have specific next steps',
   Object.assign(ui.app.editor,{sourcePlant:'plant1',sourceSn:'1001'});
   ui.showDetailsError('plant1.xlsx is unavailable: Cannot update plant1.xlsx. Save and close it in Excel, then try again. (Windows error 32)');
   const error = h.controls.get('#details-error');
-  assert.match(error.textContent,/plant1\.xlsx is in use.*Save and close it in Excel.*retry/);
+  assert.match(error.textContent,/plant1\.xlsx is in use.*Excel prompt or cell edit.*retry/);
   assert.equal(all(error,node=>node.tag==='button').length,0);
   assert.match(ui.simpleWarning('COD Date is in the future; check this date before creating the certificate'),
     /COD date is in the future.*later than today.*confirm this future date deliberately/);
@@ -4275,6 +4275,38 @@ test('Data destruction payload retains its disabled type and inward link during 
 const linkedBase = {source_kind:'workbook',plant:'plant1',sn:'1001',supplier:'Acme',location:'Mumbai',certificate_type:'standard',cod_no:'0301',certificate_status:'completed',items:[{item:'Computers',weight:20}]};
 const linkedHdd = {source_kind:'manual',plant:'plant1',record_id:'hdd-1',supplier:'Acme',location:'Mumbai',certificate_type:'destruction',cod_no:'0302',certificate_status:'generated',destruction_source:{plant:'plant1',case_id:'1001'},certificate_fields:{device_receipts:'[{"date":"2026-10-01","count":"4"}]'}};
 const settleSwitch = () => new Promise(resolve => setImmediate(resolve));
+test('A refreshed Medical draft can only repeat the review for an unchanged inward', async () => {
+  const row = {...linkedBase, certificate_type:'siemens', certificate_status:'ready', cod_no:'', form6:''};
+  for (const changed of [true, false]) {
+    const current = changed ? {...row, reference:'new reference'} : {...row, workbook_read_only:false};
+    const h = harness({fetch:async (endpoint, options) => {
+      if (endpoint === '/api/check') return {ok:true,json:async()=>({
+        state:{rows:[current],scan_complete:true}, workspace_revision:'revision-2'})};
+      if (JSON.parse(options.body).expected_revision === 'revision-1')
+        return {ok:false,status:400,json:async()=>({error:'The files changed since you opened these details.'})};
+      return {ok:true,json:async()=>({requires_confirmation:true,review_token:'new-review',workspace_revision:'revision-2'})};
+    }});
+    const form = editing(h);
+    form.values.certificate_type = 'siemens';
+    Object.assign(h.ui.app.editor, {sourceRow:row, existing:true, linkedRequestSnapshot:'null',
+      template:'siemens', fields:{siemens:{model_serial:'Scanner-123'}}});
+    const payload = {...h.ui.detailsBody(form),confirmed:true,review_token:'old-review'};
+    if (changed) {
+      await assert.rejects(h.ui.api('/api/create', payload), /selected inward changed/);
+      assert.equal(h.requests.length,2);
+      assert.equal(h.ui.app.editor.workspaceRevision,'revision-1');
+    } else {
+      const response = await h.ui.api('/api/create', payload);
+      assert.equal(response.review_token,'new-review');
+      const review = h.requests[2].payload;
+      assert.equal(review.expected_revision,'revision-2');
+      assert.equal(review.confirmed,false);
+      assert.equal(review.review_token,undefined);
+      assert.equal(review.details.certificate_fields.model_serial,'Scanner-123');
+    }
+  }
+});
+
 function linkedEditor(h, rows=[linkedBase,linkedHdd]) {
   const form=editing(h);h.ui.app.editor.existing=true;h.ui.app.state.rows=rows;
   vm.runInContext('globalThis.opened=[]; openDetails=async row=>{opened.push(row);};',h.context);

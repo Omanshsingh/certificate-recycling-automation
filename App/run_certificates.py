@@ -1011,6 +1011,7 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                                 deferred_form6 = None
                                 deferred_reference = None
                                 if (not update_excel and original_form_batch
+                                        and kind == 'standard' and str(batch.get('form6') or '').strip()
                                         and not original_form_batch.get('form6')
                                         and status_value(original_form_batch.get('_recycling_status', original_form_batch.get('issued')))
                                             not in {'generated', 'generated_manual', 'completed'}):

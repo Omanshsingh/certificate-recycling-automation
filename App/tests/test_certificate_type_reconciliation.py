@@ -63,6 +63,18 @@ class CertificateTypeReconciliationTests(unittest.TestCase):
             self.create(payload)
         self.assertEqual([path.read_bytes() for path in self.paths], before)
 
+    def test_first_pdf_after_saving_medical_inward_with_no_manifest(self):
+        change = self.reviewed('siemens')
+        change.update(edit_scope='update_excel', confirmed_excel=True)
+        web_app.save_inward_changes(change)
+        self.assertEqual(self.source()['form6'], '')
+        saved = self.reviewed('siemens', form6='')
+        self.assertEqual(self.create(saved)['created'], 1)
+        source = self.source()
+        self.assertEqual((source['certificate_type'], source['form6'], source['issued']),
+                         ('siemens', '', 'Generated'))
+        self.assertTrue(source['cod_no'])
+
     def test_confirmed_type_changes_save_selected_inward_and_keep_same_type_pdf_only_edits(self):
         other = self.paths[1].read_bytes()
         cod = None

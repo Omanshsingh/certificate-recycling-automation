@@ -200,7 +200,7 @@ class Report:
         date_needs_attention = bool(not is_system and date_warning and status not in {"na", "completed"})
         row_warnings = list(warnings or [])
         if batch.get('_workbook_read_only'):
-            row_warnings.append('Excel is open or in use. Showing its saved contents; save and close it before the app writes changes.')
+            row_warnings.append('Excel is open or in use. Showing its saved contents. The dashboard will try to save and close the workbook when writing changes.')
         if date_needs_attention and date_warning not in row_warnings:
             row_warnings.append(date_warning)
         row = {

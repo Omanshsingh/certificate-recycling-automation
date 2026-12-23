@@ -745,10 +745,10 @@ function warningInfo(value) {
   let sourceMatch = text.match(/^(.+?\.xls[mx]) is unavailable: (.+)$/i);
   if (sourceMatch && (workbookInUse(sourceMatch[2]) || /(?:close.*Excel|already locked)/i.test(sourceMatch[2]))) {
     return {...info(`${sourceMatch[1]} is in use.`, '',
-      'Save and close it in Excel. If Excel is already closed, close any file preview, then retry.'), compact:true};
+      'Finish any Excel prompt or cell edit and check for a file preview or another user, then retry.'), compact:true};
   }
   if (workbookInUse(text)) return {...info(
-    'The Excel file is in use.', '', 'Save and close it in Excel. If Excel is already closed, close any file preview, then retry.'), compact:true};
+    'The Excel file is in use.', '', 'Finish any Excel prompt or cell edit and check for a file preview or another user, then retry.'), compact:true};
   if (sourceMatch) return info(`${sourceMatch[1]} is unavailable`, sourceMatch[2], 'Check this file in Settings, then click Refresh.');
   sourceMatch = text.match(/^(.+?\.xls[mx]) could not be read: (.+)$/i);
   if (sourceMatch) return info(`${sourceMatch[1]} could not be read`, sourceMatch[2], 'Correct the workbook issue shown here, then click Refresh.');
@@ -963,8 +963,47 @@ function setBusy(on, title = 'Checking workbooks…', description = 'This usuall
   }
 }
 
-async function api(path, payload, {background = false} = {}) {
+function inwardReviewSnapshot(row) {
+  if (!hasInward(row) || recordIdentityIssue(row)) return null;
+  return JSON.stringify({
+    inward: workbookRowPayload(row), file:row.file, sheet:row.sheet, columns:row.column_mapping,
+    weight:row.certificate_weight, status:stateOf(row), issued:row.has_issued_certificate,
+    last:row.last_certificate_details, changes:row.excel_change_preview, blocked:row.issuance_blocked,
+    hdd:row.hdd_cod_no, pdf:row.pdf_relative_path || row.pdf_filename, missing:row.pdf_missing,
+    uploaded:row.uploaded_pdf_sha256, external:row.external_pdf, dateQuality:row.inward_date_quality,
+  });
+}
+
+function syncInwardRevision(editor) {
+  if (!editor || editor !== app.editor || editor.sourceSn == null || editor.template === 'destruction'
+      || app.state.scan_complete !== true || app.state.refresh_pending || !app.workspaceRevision) return false;
+  const current = editorInwardRow();
+  const snapshot = inwardReviewSnapshot(current);
+  if (!snapshot || snapshot !== inwardReviewSnapshot(editor.sourceRow)
+      || editor.linkedRequestSnapshot === undefined
+      || editor.linkedRequestSnapshot !== JSON.stringify(editorDestructionRequest() || null)) return false;
+  editor.sourceRow = current;
+  editor.workspaceRevision = app.workspaceRevision;
+  editor.issuanceBlocked = false;
+  return true;
+}
+
+function generationSnapshot(payload, rows) {
+  const selected = payload.selections || (payload.sn != null ? [payload] : []);
+  if (!selected.length) return null;
+  const result = [];
+  for (const {plant, sn} of selected) {
+    const matches = rows.filter(row => hasInward(row) && row.plant === plant && String(row.sn) === String(sn));
+    const snapshot = matches.length === 1 && inwardReviewSnapshot(matches[0]);
+    if (!snapshot) return null;
+    result.push(snapshot);
+  }
+  return JSON.stringify(result);
+}
+
+async function api(path, payload, {background = false, checkedAgain = false} = {}) {
   const stateVersion = app.stateVersion || 0;
+  const editor = app.editor;
   if (payload !== undefined && revisionEndpoints.has(path)) payload = { ...payload, expected_revision: payload.expected_revision ?? app.workspaceRevision ?? app.state.workspace_revision ?? '' };
   const options = payload === undefined ? { method: 'GET' } : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
@@ -990,7 +1029,7 @@ async function api(path, payload, {background = false} = {}) {
   catch (error) {
     if (error.name === 'AbortError') {
       const message = path === '/api/workbook-changes' || path === '/api/check'
-        ? 'The Excel check is taking longer than expected. Your last checked list is still available; close both plant workbooks, then try Refresh again.'
+        ? 'Excel is taking longer than expected. The dashboard will check again automatically.'
         : path === '/api/templates'
           ? 'Certificate templates are taking too long to load. The company list is still available; try Refresh.'
           : 'The company list is taking too long to load. Click Refresh to try again; your Excel files and PDFs are unchanged.';
@@ -1009,15 +1048,46 @@ async function api(path, payload, {background = false} = {}) {
     const error = new Error((data.error || `Request failed (${response.status}).`) + (response.status === 409 ? ' Refresh Excel and reopen the details to review the latest data. Your working draft is kept.' : ''));
     error.clientRequestEnded = path === '/api/clients/add' && data.client_request_ended === true;
     error.workspaceChanged = /files changed|Excel has changed|files have changed/i.test(error.message);
-    if (error.workspaceChanged && path !== '/api/check') {
-      // Reload the queue, never replay the rejected write. An open review
-      // pauses normal polling, so otherwise every later action stays stale.
+    if (error.workspaceChanged && path !== '/api/check' && !checkedAgain) {
+      // An open review pauses normal polling. Reload and compare the selected
+      // records before asking for a new review. Never replay a confirmed write.
+      const generation = path === '/api/generate' && generationSnapshot(payload,
+        payload.selections ? app.bulkRows || [] : app.state.rows);
       try {
         const current = await api('/api/check', {}, {background});
         if (current.state && typeof current.workspace_revision === 'string') {
+          if (current.settings?.workbook_paths) app.settings.workbook_paths = current.settings.workbook_paths;
           setState(current.state);
           error.workspaceRecovered = true;
-          error.message += ' The company list has now been refreshed. Reopen the entry to review the latest Excel details. Your entered details are kept.';
+          if (generation && app.state.scan_complete === true && !app.state.refresh_pending
+              && generation === generationSnapshot(payload, app.state.rows)) {
+            const fresh = {...payload, expected_revision:app.workspaceRevision, confirmed:false};
+            delete fresh.review_token;
+            delete fresh.override_reason;
+            return api(path, fresh, {background, checkedAgain:true});
+          }
+          const selected = editor && editor === app.editor && payload?.source_sn != null
+            && String(payload.source_sn) === String(editor.sourceSn) && payload.source_plant === editor.sourcePlant
+            && payload.expected_revision === editor.workspaceRevision;
+          if (selected && syncInwardRevision(editor)) {
+            saveWorkingDraft();
+            // Repeat only a preview or an unconfirmed review. A stale confirmation
+            // must never issue a certificate, even if the inward still matches.
+            if (path === '/api/preview' || (path === '/api/create' && payload.edit_scope !== 'remove_excel')) {
+              const fresh = {...payload, expected_revision:editor.workspaceRevision};
+              if (path === '/api/create') {
+                fresh.confirmed = false;
+                delete fresh.review_token;
+                delete fresh.override_reason;
+              }
+              return api(path, fresh, {background, checkedAgain:true});
+            }
+            error.message = 'Your edits are kept. The inward still matches Excel. Select Save again to continue.';
+          } else if (selected) {
+            error.message = 'The selected inward changed in Excel. Your edits are still in this form. Review the latest entry before saving.';
+          } else {
+            error.message += ' The company list has now been refreshed. Reopen the entry to review the latest Excel details. Your entered details are kept.';
+          }
         }
       } catch { /* Keep the original error if Excel cannot be refreshed yet. */ }
     }
@@ -1408,7 +1478,7 @@ function uploadCanReplace(row) {
 
 function reviewUploadSlot(editor = app.editor) {
   const row = editor?.sourceRow;
-  if (!row || editor.noCertificate || recordIdentityIssue(row) || row.workbook_read_only
+  if (!row || editor.noCertificate || recordIdentityIssue(row)
       || editor.template !== templateId(row)) return null;
   const certificate_type = editor.template;
   const replacing = uploadCanReplace(row);
@@ -1418,7 +1488,7 @@ function reviewUploadSlot(editor = app.editor) {
     if (link?.plant) {
       const parent = app.state.rows.find(inward => hasInward(inward) && inward.plant === link.plant
         && String(inward.sn) === String(link.case_id));
-      if (!parent || parent.workbook_read_only || recordIdentityIssue(parent)) return null;
+      if (!parent || recordIdentityIssue(parent)) return null;
     }
     if (replacing) return {row, replacing, target:{record_id:row.record_id, certificate_type}};
     if (certificate_type !== 'destruction' || !link || row.destruction_requested === false
@@ -2443,6 +2513,7 @@ function makeDetailRow(row, index) {
   const facts = element('dl', 'certificate-facts');
   const weight = certificate.certificate_weight || row.display_weight;
   for (const [label, value] of [['Certificate Weight', weight != null ? `${readableNumber(weight)} kg` : 'Not entered'], ['Form 6', certificate.form6 || 'Not entered'], ['Reference', certificate.reference || 'Not entered'], ['SN', row.sn || 'Manual certificate']]) {
+    if (label === 'Form 6' && templateId(row) !== 'standard') continue;
     if (label === 'Reference' && templateId(row) === 'destruction') continue;
     const fact = element('div'); fact.append(element('dt', '', label), element('dd', '', value)); facts.append(fact);
   }
@@ -2584,7 +2655,7 @@ function renderWorkbookIssues() {
   const issueHelp = $('#workbook-issues > p');
   if (issueHelp) issueHelp.textContent = startupSnapshot
     ? (app.workbookSyncError
-      ? 'Your last checked company list is still available. Close both plant workbooks, then select Refresh to check them again.'
+      ? 'Your last checked company list is available. The dashboard will check the workbooks again automatically.'
       : 'Your last checked company list is shown while the app checks Excel. Certificate creation will be available when the check finishes.')
     : app.state.scan_complete === false
       ? 'Companies we could read are shown below. Certificate creation is paused until the connected workbooks can be checked.'
@@ -3073,7 +3144,7 @@ function linkedHddSaveSnapshot() {
   if (editor?.template !== 'destruction' || !editor.destructionSource?.plant || editor.destructionSource.record_id) return null;
   const inward = editorInwardRow();
   const request = editorDestructionRequest();
-  if (!inward || inward.workbook_read_only || !request?.raw_details || request.record_id !== editor.recordId) return null;
+  if (!inward || !request?.raw_details || request.record_id !== editor.recordId) return null;
   return JSON.stringify({
     inward: workbookRowPayload(inward), file: inward.file, sheet: inward.sheet, row: inward.row,
     columns: inward.column_mapping, inwardStatus: stateOf(inward), hddNumber: inward.hdd_cod_no,
@@ -3402,7 +3473,7 @@ function updateSourceControls() {
   certificateWeight.closest('.field').hidden = false;
   form.elements.namedItem('case_id').closest('.field').hidden = manual || !canCreate;
   form.elements.namedItem('inward_date').closest('.field').hidden = !newEntry && manual && kind === 'siemens';
-  form.elements.namedItem('form6').closest('.field').hidden = canCreate && kind !== 'standard' && !newEntry;
+  form.elements.namedItem('form6').closest('.field').hidden = kind === 'siemens' || (canCreate && kind !== 'standard' && !newEntry);
   form.elements.namedItem('reference').closest('.field').hidden = canCreate && kind === 'destruction';
   certificateWeight.closest('.field').querySelector('span').textContent = certificateWeight.required
     ? 'Certificate Weight (kg) · Required' : 'Certificate Weight (kg)';
@@ -3410,7 +3481,7 @@ function updateSourceControls() {
   $('#edit-items-hint').hidden = manual || app.editor.firstGeneration || !app.editor.itemHint;
   $('#details-description').textContent = manual
     ? 'Enter the company details below. You do not need an Excel row.'
-    : app.editor?.firstGeneration && !form.elements.namedItem('form6').value.trim()
+    : app.editor?.firstGeneration && kind === 'standard' && !form.elements.namedItem('form6').value.trim()
       ? 'Enter the Form 6 number now. It will be saved with the certificate.'
     : existingWorkbook ? 'These details came from Excel. Change only what you need, then check the preview.'
     : 'Enter the company details. The app will save a new Excel row with the PDF.';
@@ -3754,7 +3825,7 @@ function setEditorMode(editing = false) {
   $('#template-editor').hidden = summaryVisible;
   $('#edit-items-hint').hidden = summaryVisible || !app.editor?.itemHint;
   $('#editor-summary-note').textContent = first && editing
-    ? (!form.elements.namedItem('form6').value.trim()
+    ? (app.editor.template === 'standard' && !form.elements.namedItem('form6').value.trim()
       ? 'The Form 6 number will be saved to Excel with the certificate.'
       : 'Choose whether to save these changes to Excel when you save.')
     : '';
@@ -4067,7 +4138,7 @@ async function openDetails(row = null, skipRecovery = false, startEditing = fals
     noCertificate: Boolean(sourceRow && stateOf(sourceRow) === 'na'),
     destructionSource: row?.destruction_source || row?.raw_details?.destruction_source || null,
     localInwardId: row && isManual(row) && id !== 'destruction' ? row.record_id : null,
-    editingDetails: Boolean(uploadRow || startEditing || !row || (row && !isManual(row) && !issued && (!row.form6 || !row.reference))),
+    editingDetails: Boolean(uploadRow || startEditing || !row || (row && !isManual(row) && !issued && ((id === 'standard' && !row.form6) || !row.reference))),
     pdfEditUsed: Boolean(startEditing && row && !isManual(row) && !issued),
     firstGeneration: Boolean(row && !isManual(row) && !issued), sourceLocation: sourceRow?.location || '',
     reviewEdits: Boolean(row && !isManual(row)),
@@ -4081,6 +4152,7 @@ async function openDetails(row = null, skipRecovery = false, startEditing = fals
     fields: { [id]: { ...((!uploadRow && issuedDetails?.certificate_fields) || row?.certificate_fields || {}) } }, annexures: {}, annexureId: ((!uploadRow && issuedDetails?.certificate_fields) || row?.certificate_fields)?._annexure || null,
     touched: new Set(), sourceExplicit: false, rawNumeric: {}, rawDetails: isManual(row || {}) ? { ...(row.raw_details || {}) } : {}, workspaceRevision: app.workspaceRevision ?? app.state.workspace_revision ?? '' };
   app.editor.linkedHddSaveSnapshot = linkedHddSaveSnapshot();
+  app.editor.linkedRequestSnapshot = JSON.stringify(editorDestructionRequest() || null);
   form.elements.namedItem('certificate_type').value = id;
   form.elements.namedItem('source_kind').value = row ? (isManual(row) ? 'manual' : 'workbook') : 'workbook';
   form.elements.namedItem('edit_scope').value = row && !isManual(row) ? 'certificate_only' : 'update_excel';
@@ -4142,7 +4214,7 @@ async function openDetails(row = null, skipRecovery = false, startEditing = fals
   app.editor.excelBaseline = sourceRow && !isManual(sourceRow) ? workbookRowPayload(sourceRow) : null;
   renderChangeSummary();
   $('#working-draft-status').textContent = app.editor.firstGeneration
-    ? (!form.elements.namedItem('form6').value.trim()
+    ? (id === 'standard' && !form.elements.namedItem('form6').value.trim()
       ? 'The Form 6 number will be saved to Excel when you create the certificate.'
       : 'Edits are saved on this computer. You will be asked before Excel is updated.')
     : 'Edits are saved on this computer. Choose whether to update Excel when saving corrections.';
@@ -4363,6 +4435,7 @@ async function restoreWorkingDraft() {
     app.editor.pdfEditUsed = Boolean(saved.editor.pdfEditUsed);
     app.editor.reviewEdits = Boolean(sourceRow) || Boolean(saved.editor.reviewEdits);
     if (sourceRow) {
+      syncInwardRevision(app.editor);
       app.editor.issuedCertificate = Boolean(sourceRow.has_issued_certificate || ['generated', 'generated_manual', 'completed'].includes(stateOf(sourceRow)));
       app.editor.firstGeneration = !app.editor.issuedCertificate;
       app.editor.sourceLocation = sourceRow.location || '';
@@ -4592,6 +4665,7 @@ function detailsBody(form) {
   // Old certificates may contain a printed-name override. An explicit edit
   // to the company (or Standard location) must use the main fields instead.
   const newMedical = app.editor.newEntry && details.certificate_type === 'siemens';
+  if (newMedical) details.form6 = '';
   if (!newMedical && (app.editor.touched.has('supplier')
       || (app.editor.template === 'standard' && app.editor.touched.has('location')))) {
     details.certificate_fields.company_display = '';
@@ -4691,7 +4765,8 @@ function showExcelSaveChoice(payload, mode) {
   $('#excel-save-no').textContent = saveOnly ? 'No, keep editing' : 'No, keep Excel details';
   const source = (app.editor.excelBaseline || app.editor.baseline)?.details || {};
   const requiredDetails = app.editor.firstGeneration && !saveOnly
-    ? [['form6','Form 6 number'],['reference','reference number']].filter(([key]) => !source[key] && payload.details[key]).map(([,label]) => label) : [];
+    ? [['form6','Form 6 number'],['reference','reference number']].filter(([key]) =>
+        (key !== 'form6' || payload.details.certificate_type === 'standard') && !source[key] && payload.details[key]).map(([,label]) => label) : [];
   if (requiredDetails.length) {
     $('#excel-save-description').textContent = `The ${requiredDetails.join(' and ')} must be recorded in Excel. Save the other changes too?`;
     $('#excel-save-no').textContent = 'No, only save required details';

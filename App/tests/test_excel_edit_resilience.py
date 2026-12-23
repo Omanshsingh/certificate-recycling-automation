@@ -69,6 +69,27 @@ class ExcelEditResilienceTests(unittest.TestCase):
         return report
 
     @unittest.skipUnless(os.name == 'nt', 'Windows file sharing behavior')
+    def test_only_interactive_write_releases_the_connected_file_and_rechecks_edits(self):
+        from excel_handoff import interactive_writes
+        from contextlib import ExitStack
+        original = workspace_revision(self.root)
+        with ExitStack() as locks, interactive_writes([self.paths[0]]):
+            locks.enter_context(saved_workbook_open_for_reading(self.paths[0]))
+            def save_edits(path, backup):
+                locks.close()
+                make_workbook(path, [{'sn':'1001', 'supplier':'Edited in Excel'}])
+                return True
+            with patch('excel_handoff.save_and_close', side_effect=save_edits) as release:
+                self.assertTrue(self.check()['scan_complete'])
+                release.assert_not_called()
+                with self.assertRaisesRegex(ValueError, 'files changed'):
+                    web_app.save_inward_changes(dict(plant='plant1', source_plant='plant1', source_sn='1001',
+                        details=web_app.editor_details(read_batches(self.paths[0])[0]),
+                        confirmed_excel=True, expected_revision=original))
+                release.assert_called_once_with(self.paths[0], self.root / 'backups')
+        self.assertEqual(read_batches(self.paths[0])[0]['supplier'], 'Edited in Excel')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows file sharing behavior')
     def test_refresh_only_attempts_completion_repairs_that_need_writes_and_never_waits_for_excel(self):
         make_workbook(self.paths[0], [
             {'sn': '1001', 'status': 'Ready'}, {'sn': '1002', 'status': 'Generated'},

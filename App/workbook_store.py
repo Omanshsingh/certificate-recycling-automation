@@ -223,7 +223,7 @@ def _register_layout_blocks(sheet, batches):
     return _inward_blocks(sheet, records)
 
 
-def _style_inward_dividers(sheet, blocks):
+def _style_inward_dividers(sheet, blocks, *, no_internal_columns=()):
     """Give every physical edge a style, including merged-cell placeholders."""
     light = Side(style='thin', color='FFD1D5DB')
     dark = Side(style='medium', color='FF000000')
@@ -240,6 +240,11 @@ def _style_inward_dividers(sheet, blocks):
                 right = not merged or cell.column == merged.max_col
                 top = (2 if row == first else 1) if not merged or row == merged.min_row else 0
                 bottom = (2 if row == last else 1) if not merged or row == merged.max_row else 0
+                if cell.column in no_internal_columns:
+                    if row != first:
+                        top = 0
+                    if row != last:
+                        bottom = 0
                 if merged and row == merged.min_row and left:
                     bottom = 2 if merged.max_row == last else 1
                 style = copy(cell._style) if cell._style is not None else None
@@ -333,7 +338,7 @@ def _client_block_merges(sheet, blocks, columns, occupied_cells, unassigned_rows
 
 def _consolidated_layout(book, sheet, xml, styles_xml):
     """Use the same 18-column template for both generations of plant registers."""
-    from openpyxl.styles import Font, Border
+    from openpyxl.styles import Font, Border, PatternFill
     from plant_workbook_template import WIDTHS
     from register_presentation import _set_attribute, _alignment_style, DATE_FORMAT
 
@@ -343,13 +348,14 @@ def _consolidated_layout(book, sheet, xml, styles_xml):
              for bold in (False, True)]
     edge = Side(style='thin', color='FF000000')
     header_border = book._borders.add(Border(left=edge, right=edge, top=edge, bottom=edge))
+    plain_white = book._fills.add(PatternFill(fill_type='solid', fgColor='FFFFFFFF'))
     def format_cell(definition, column, header, prefix):
         definition = _set_attribute(definition, 'numFmtId', 0 if header else formats[column - 1])
         definition = _set_attribute(definition, 'fontId', fonts[header])
         if header:
             definition = _set_attribute(definition, 'borderId', header_border)
         else:
-            definition = _set_attribute(definition, 'fillId', 0)
+            definition = _set_attribute(definition, 'fillId', plain_white if column in (16, 17) else 0)
         return _alignment_style(definition, prefix, top_left=True, wrap=True, disable_shrink=False)
 
     def resize(match):
@@ -397,7 +403,7 @@ def _register_border_styles(book, sheet, blocks, xml, styles_xml, unassigned_row
         cell = sheet[attrs['r']]
         originals[cell.coordinate] = int(attrs.get('s', 0))
         cell._style = copy(book._cell_styles[originals[cell.coordinate]])
-    _style_inward_dividers(sheet, blocks)
+    _style_inward_dividers(sheet, blocks, no_internal_columns={cols[key] + 1 for key in ('cod_no', 'cod_date') if key in cols})
     formats = _element(styles_xml, 'cellXfs').search(styles_xml)
     definitions = [m.group() for m in _element(formats.group(), 'xf').finditer(formats.group())]
     original_count = len(definitions)
@@ -426,7 +432,7 @@ def _register_border_styles(book, sheet, blocks, xml, styles_xml, unassigned_row
                 ids[cell.coordinate] = known[definition]
     if len(definitions) == original_count:
         return ids, styles_xml, xml
-    emitted = sync_generated_styles(book, styles_xml, include_fonts=standard)
+    emitted = sync_generated_styles(book, styles_xml, include_fonts=standard, include_fills=standard)
     emitted_formats = _element(emitted, 'cellXfs').search(emitted)
     block = formats.group()
     block = block[:block.rfind('</')] + ''.join(definitions[original_count:]) + block[block.rfind('</'):]
@@ -818,7 +824,7 @@ def sort_register_by_inward_date(data, *, source_rows=None, book=None):
             book.close()
 
 
-def sync_generated_styles(book, styles_xml, *, include_number_formats=False, include_fonts=False):
+def sync_generated_styles(book, styles_xml, *, include_number_formats=False, include_fonts=False, include_fills=False):
     """Save styles synthesized when openpyxl reads merged border edges.
 
     Style IDs registered by Cell.style_id may exceed the original XLSX style
@@ -835,6 +841,8 @@ def sync_generated_styles(book, styles_xml, *, include_number_formats=False, inc
     sections = [('borders', 'border'), ('cellXfs', 'xf')]
     if include_fonts:
         sections.insert(0, ('fonts', 'font'))
+    if include_fills:
+        sections.insert(0, ('fills', 'fill'))
     for section_name, child_name in sections:
         original = _element(styles_xml, section_name).search(styles_xml)
         emitted = _element(generated, section_name).search(generated)
@@ -1787,8 +1795,19 @@ class WorkbookSession:
         self.order_warning = None
 
     def __enter__(self):
-        self.context = exclusive_file(self.path, wait_timeout=self.lock_timeout)
-        self.stream = self.context.__enter__()
+        from excel_handoff import can_release, save_and_close
+        interactive = self.lock_timeout > 0 and can_release(self.path)
+        self.context = exclusive_file(self.path, wait_timeout=0 if interactive else self.lock_timeout)
+        try:
+            self.stream = self.context.__enter__()
+        except LockBusyError:
+            if not interactive:
+                raise
+            # Only a real interactive write may touch an open register.
+            # Retry the lock even for transient locks from another process.
+            save_and_close(self.path, self.backup_dir)
+            self.context = exclusive_file(self.path, wait_timeout=self.lock_timeout)
+            self.stream = self.context.__enter__()
         try:
             self.data = self.stream.read()
             from inward_serials import bind_workbook

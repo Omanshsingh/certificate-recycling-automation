@@ -66,6 +66,7 @@ WORKBOOK_CHECK_ACTIVE = threading.Event()
 CLIENT_ADDED_TIMES_LOCK = threading.RLock()
 STOPPING = False
 WORKBOOK_CHECK_STAMPS = {}
+OPEN_REGISTER_CHECKS = {}
 LINKED_STATUS_STAMPS = {}
 WORKSPACE_STATE_CACHE = None
 PREVIEW_CACHE = OrderedDict()
@@ -433,6 +434,20 @@ def workbook_check_stamp(paths):
     return tuple(stamp)
 
 
+def _still_open(paths):
+    """Probe only previously locked registers so closing Excel triggers one full check."""
+    from workbook_store import exclusive_file
+    for path in paths:
+        try:
+            with exclusive_file(path, wait_timeout=0):
+                return False
+        except LockBusyError:
+            continue
+        except OSError:
+            return False
+    return bool(paths)
+
+
 def check_workbook_changes():
     settings = load_settings(ROOT)
     if not any(value.strip() for value in settings['workbook_paths']):
@@ -442,6 +457,12 @@ def check_workbook_changes():
     try:
         paths = configured_paths()
         stamp = workbook_check_stamp(paths)
+        pending = OPEN_REGISTER_CHECKS.get(str(ROOT))
+        if (pending and pending[0] == stamp and WORKSPACE_STATE_CACHE
+                and WORKSPACE_STATE_CACHE[1].get('run_id') == pending[1]
+                and workbook_report_matches(WORKSPACE_STATE_CACHE[1], paths)
+                and _still_open(pending[2])):
+            return {'changed': False}
         if (WORKBOOK_CHECK_STAMPS.get(str(ROOT)) == stamp
                 and LINKED_STATUS_STAMPS.get(str(ROOT)) == stamp
                 and reusable_workbook_report(checked_display_report(paths))):
@@ -800,6 +821,7 @@ def reusable_workbook_report(report):
 
 def refresh(paths=None, *, force=False):
     started = time.perf_counter()
+    OPEN_REGISTER_CHECKS.pop(str(ROOT), None)
     timings = {}
     settings = load_settings(ROOT)
     if not any(value.strip() for value in settings['workbook_paths']):
@@ -859,9 +881,16 @@ def refresh(paths=None, *, force=False):
         except OSError:
             WORKBOOK_CHECK_STAMPS.pop(str(ROOT), None)
             state['scan_complete'] = False
-            state['setup_warning'] = 'An Excel file became unavailable while refreshing. Save and close it in Excel, check its path in Settings, then refresh again. No certificate was created.'
+            state['setup_warning'] = 'An Excel file became unavailable. Check its path in Settings. The dashboard will check again automatically.'
     else:
         WORKBOOK_CHECK_STAMPS.pop(str(ROOT), None)
+        locked = {row.get('file') for row in state.get('rows', []) if row.get('workbook_read_only')}
+        pending = [p for p in paths if p and str(p) in locked]
+        if pending and state.get('scan_complete') and state.get('run_id') and not state.get('refresh_pending'):
+            try:
+                OPEN_REGISTER_CHECKS[str(ROOT)] = (workbook_check_stamp(paths), state['run_id'], pending)
+            except OSError:
+                pass
     return state
 
 
@@ -2750,7 +2779,9 @@ class Handler(BaseHTTPRequestHandler):
                 cached = WORKSPACE_STATE_CACHE
                 if result.get('changed') is False and known_revision is not None and cached:
                     revision, state = cached
-                    if revision and reusable_workbook_report(state) and workbook_report_matches(
+                    if revision and (reusable_workbook_report(state) or (
+                            str(ROOT) in OPEN_REGISTER_CHECKS and OPEN_REGISTER_CHECKS[str(ROOT)][1] == state.get('run_id')
+                    )) and workbook_report_matches(
                             state, workbook_slots(load_settings(ROOT)['workbook_paths'])) and (
                             known_revision != revision or known_report != (state.get('run_id') or '-')):
                         result.update(state=state, workspace_revision=revision)
@@ -2917,8 +2948,9 @@ class Handler(BaseHTTPRequestHandler):
         if STOPPING:
             self.send_error_json('The dashboard is closing. Reopen it before starting another action.', 503)
             return
-        checking_workbooks = WORKBOOK_CHECK_ACTIVE.is_set() or path == '/api/check'
-        if not OPERATION_LOCK.acquire(timeout=1 if checking_workbooks and path != '/api/stop' else 30):
+        # A full register check can take several seconds. Queue the user's
+        # preview or save behind it instead of rejecting it after one second.
+        if not OPERATION_LOCK.acquire(timeout=45 if WORKBOOK_CHECK_ACTIVE.is_set() else 30):
             self.close_connection = True
             message = ('Excel is still being checked. Try again when the check finishes.'
                        if WORKBOOK_CHECK_ACTIVE.is_set()
@@ -2932,7 +2964,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/check':
                 self.serve_workbook_check(self._do_post)
             else:
-                self._do_post()
+                from excel_handoff import WRITE_ACTIONS, interactive_writes
+                if path in WRITE_ACTIONS and os.name == 'nt':
+                    with interactive_writes(load_settings(ROOT)['workbook_paths']):
+                        self._do_post()
+                else:
+                    self._do_post()
         finally:
             OPERATION_LOCK.release()
 
