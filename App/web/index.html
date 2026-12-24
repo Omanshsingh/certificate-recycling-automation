@@ -15,43 +15,92 @@
     <main class="main-content">
       <header class="topbar">
         <a class="brand topbar-brand" href="#" aria-label="Ecoreco certificate workspace">
-          <span class="brand-mark" aria-hidden="true">E</span>
+          <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 23C1 11 16 9 24 5c2 15-2 21-13 20M6 27l12-13M12 20h6"/></svg></span>
           <span class="brand-copy"><strong>ecoreco</strong><small>Certificate management</small></span>
         </a>
+        <nav class="workspace-tabs" aria-label="Certificate workspace"><button type="button" id="view-analytics" aria-pressed="false" aria-controls="analytics-workspace">Dashboard</button><button type="button" id="view-records" aria-pressed="true" aria-controls="records-workspace">Companies</button><button type="button" id="view-files" aria-pressed="false" aria-controls="folder-inventory">Saved certificates <span id="saved-total">0</span></button></nav>
         <div class="topbar-right"><span class="secure-pill"><span class="secure-dot"></span>Only on this computer</span><span class="date-label" id="today-label"></span><button class="button button-quiet" id="open-settings" aria-haspopup="dialog" aria-controls="settings-modal"><span class="button-icon" aria-hidden="true">⚙</span>Settings</button><button class="button button-quiet exit-button" id="stop-app"><span class="button-icon" aria-hidden="true">×</span>Close dashboard</button></div>
       </header>
 
       <section class="page-heading">
         <div>
           <h1 id="page-title">Your certificates</h1>
+          <p id="analytics-calendar" hidden><b id="analytics-today"></b> created today <span>·</span> <b id="analytics-week"></b> since Monday</p>
           <p id="page-description">Find a company, check its certificate, and create the PDF.</p>
         </div>
         <div class="heading-actions">
+          <label class="dashboard-plant"><span class="visually-hidden">Plant</span><select id="analytics-plant"><option value="all">All records</option><option value="plant1">Plant 1</option><option value="plant2">Plant 2</option></select></label>
           <button class="button button-quiet" id="refresh-button"><span class="button-icon" aria-hidden="true">↻</span>Refresh</button>
           <button type="button" class="button button-primary" id="new-button" aria-haspopup="dialog" aria-controls="details-modal"><span class="button-icon" aria-hidden="true">＋</span>New</button>
         </div>
       </section>
 
-      <nav class="workspace-tabs" aria-label="Certificate workspace"><button type="button" id="view-analytics" aria-pressed="false" aria-controls="analytics-workspace">Dashboard</button><button type="button" id="view-records" aria-pressed="true" aria-controls="records-workspace">Companies</button><button type="button" id="view-files" aria-pressed="false" aria-controls="folder-inventory">Saved certificates <span id="saved-total">0</span></button></nav>
       <section id="analytics-workspace" class="analytics" aria-label="Certificate dashboard" hidden>
-        <div class="analytics-toolbar"><div><h2>Certificate activity</h2><p id="analytics-range"></p></div><div class="analytics-filters"><label><span class="visually-hidden">Plant</span><select id="analytics-plant"><option value="all">All records</option><option value="plant1">Plant 1</option><option value="plant2">Plant 2</option></select></label><label><span class="visually-hidden">Dates</span><select id="analytics-period"><option value="today">Today</option><option value="week">Last 7 days</option><option value="month" selected>This month</option><option value="quarter">Last 90 days</option></select></label></div></div>
         <div id="analytics-message" class="analytics-message" role="status" aria-live="polite">Loading dashboard…</div>
         <div id="analytics-content" hidden>
+          <section class="analytics-work-panel" aria-labelledby="analytics-work-title">
+            <div class="analytics-panel-heading">
+              <h2 id="analytics-work-title">Work to do</h2>
+              <span>All dates</span>
+              <span id="analytics-updated" role="status"></span>
+            </div>
+            <div class="analytics-work-list">
+              <div id="analytics-queue" class="analytics-queue"></div>
+              <button type="button" id="analytics-overdue" class="analytics-work-card overdue">
+                <span class="analytics-work-label">Over 30 days</span><strong id="analytics-overdue-count">0</strong>
+              </button>
+            </div>
+          </section>
+          <div class="analytics-toolbar">
+            <h2>Certificate activity</h2>
+            <p id="analytics-range"></p>
+            <label><span class="visually-hidden">Activity period</span>
+              <select id="analytics-period"><option value="today">Today</option><option value="week">Last 7 days</option><option value="month" selected>This month</option><option value="quarter">Last 90 days</option></select>
+            </label>
+          </div>
           <div class="analytics-numbers">
-            <article class="analytics-number-card analytics-main-card"><h3 id="analytics-created-label">Certificates created this month</h3><strong id="analytics-created">0</strong><p id="analytics-comparison"></p></article>
-            <article class="analytics-number-card"><h3>Certificates created today</h3><strong id="analytics-today">0</strong><p><b id="analytics-week">0</b> this week <span class="analytics-separator">·</span> Mon–today</p></article>
-            <article class="analytics-number-card"><h3>Client entries</h3><strong id="analytics-received">0</strong><p id="analytics-received-period">This month · By received date</p></article>
-            <article class="analytics-number-card"><h3>Typical time to create</h3><strong class="analytics-time" id="analytics-turnaround">—</strong><p>From inward to PDF <span id="analytics-time-sample"></span></p></article>
+            <article class="analytics-number-card analytics-main-card">
+              <h3 id="analytics-created-label">Certificates created</h3><strong id="analytics-created">0</strong>
+              <p id="analytics-comparison"></p>
+            </article>
+            <article class="analytics-number-card">
+              <h3>Client entries</h3><strong id="analytics-received">0</strong>
+              <p id="analytics-received-period"></p>
+            </article>
+            <article class="analytics-number-card">
+              <h3>Certificates reissued</h3><strong id="analytics-reissues">0</strong>
+              <p>Corrections to existing CODs</p>
+            </article>
+            <article class="analytics-number-card">
+              <h3>Median turnaround</h3><strong class="analytics-time" id="analytics-turnaround">—</strong>
+              <p id="analytics-time-sample"></p>
+            </article>
           </div>
           <div class="analytics-chart-row">
-            <section class="analytics-panel analytics-trend"><div class="analytics-panel-heading"><h2>Certificates created</h2><span>Each day</span></div><div id="analytics-chart" class="analytics-chart" tabindex="0" role="group" aria-label="Certificates created each day. Use left and right arrow keys to read each date."></div><p id="analytics-chart-detail" class="analytics-chart-detail" aria-live="polite"></p></section>
-            <section class="analytics-panel analytics-types"><div class="analytics-panel-heading"><h2>What was created</h2><span id="analytics-type-total"></span></div><div id="analytics-types" class="analytics-bars"></div></section>
+            <section class="analytics-panel analytics-trend">
+              <div class="analytics-panel-heading">
+                <h2>Daily certificates</h2>
+                <label class="analytics-compare"><input type="checkbox" id="analytics-compare"> Compare with previous period</label>
+              </div>
+              <div id="analytics-chart" class="analytics-chart" tabindex="0" role="group" aria-label="Certificates created each day. Use left and right arrow keys to read each date."></div>
+              <p id="analytics-chart-detail" class="analytics-chart-detail" aria-live="polite"></p>
+            </section>
+            <section class="analytics-panel analytics-types">
+              <div class="analytics-panel-heading"><h2>By certificate type</h2><span id="analytics-type-total"></span></div>
+              <div id="analytics-types" class="analytics-bars"></div>
+            </section>
           </div>
           <div class="analytics-bottom-row">
-            <section class="analytics-panel"><div class="analytics-panel-heading"><h2>By plant</h2><span>Certificates created</span></div><div id="analytics-plants" class="analytics-plants"></div><p id="analytics-unassigned" class="analytics-unassigned" hidden></p></section>
-            <section class="analytics-panel"><div class="analytics-panel-heading"><h2>Needs attention</h2><span>All dates</span></div><div class="analytics-queue" id="analytics-queue"></div><button type="button" id="analytics-overdue" class="analytics-overdue"><span><strong id="analytics-overdue-count">0</strong> waiting over 30 days</span><span aria-hidden="true">View →</span></button></section>
+            <section class="analytics-panel">
+              <div class="analytics-panel-heading"><h2>By plant</h2><span>Certificates created</span></div>
+              <div id="analytics-plants" class="analytics-plants"></div>
+              <p id="analytics-unassigned" class="analytics-unassigned" hidden></p>
+            </section>
+            <section class="analytics-panel">
+              <div class="analytics-panel-heading"><h2>Recent activity</h2><span>App history</span></div>
+              <ul id="analytics-recent" class="analytics-recent"></ul>
+            </section>
           </div>
-          <p id="analytics-updated" class="analytics-updated" role="status"></p>
         </div>
       </section>
       <section id="records-workspace" aria-label="Companies and certificates">
@@ -109,7 +158,7 @@
             <tbody id="queue-body"><tr><td colspan="6"><div class="loading-state"><span class="spinner"></span>Reading Excel…</div></td></tr></tbody>
           </table>
         </div>
-        <footer class="table-footer"><span id="visible-count">—</span><div class="page-controls" id="page-controls" hidden><button type="button" class="button button-quiet" id="previous-page">Previous</button><span id="page-count"></span><button type="button" class="button button-quiet" id="next-page">Next</button></div></footer>
+        <footer class="table-footer"><span id="visible-count">—</span><nav class="page-controls" id="page-controls" aria-label="Company pages" hidden><button type="button" class="button button-quiet page-edge" id="first-page" aria-label="First company page">First</button><button type="button" class="button button-quiet" id="previous-page">Previous</button><label class="page-jump"><span>Page</span><input type="number" id="company-page-input" min="1" value="1" inputmode="numeric" aria-label="Company page number"><span id="page-count"></span></label><button type="button" class="button button-quiet page-go" id="company-page-go">Go</button><button type="button" class="button button-quiet" id="next-page">Next</button><button type="button" class="button button-quiet page-edge" id="last-page" aria-label="Last company page">Last</button><label class="page-size-label"><span>Rows</span><select id="company-page-size" aria-label="Companies per page"><option>10</option><option>25</option><option>50</option><option>100</option></select><span>per page</span></label></nav></footer>
       </section>
       </section>
       <section class="folder-inventory" id="folder-inventory" aria-label="Saved certificates" hidden>
@@ -123,7 +172,7 @@
         <ul class="saved-files" id="folder-inventory-files"></ul>
         <div class="saved-files-footer">
           <span id="saved-visible-count" role="status"></span>
-          <div class="page-controls" id="saved-file-pages" hidden><button type="button" class="button button-quiet" id="saved-files-previous">Previous</button><span id="saved-file-page-count"></span><button type="button" class="button button-quiet" id="saved-files-next">Next</button></div>
+          <nav class="page-controls saved-page-controls" id="saved-file-pages" aria-label="Saved certificate pages" hidden><button type="button" class="button button-quiet page-edge" id="saved-files-first" aria-label="First saved certificate page">First</button><button type="button" class="button button-quiet" id="saved-files-previous">Previous</button><label class="page-jump"><span>Page</span><input type="number" id="saved-file-page-input" min="1" value="1" inputmode="numeric" aria-label="Saved certificate page number"><span id="saved-file-page-count"></span></label><button type="button" class="button button-quiet page-go" id="saved-file-page-go">Go</button><button type="button" class="button button-quiet" id="saved-files-next">Next</button><button type="button" class="button button-quiet page-edge" id="saved-files-last" aria-label="Last saved certificate page">Last</button><label class="page-size-label"><span>Rows</span><select id="saved-file-page-size" aria-label="Saved certificates per page"><option>10</option><option>25</option><option>50</option><option>100</option></select><span>per page</span></label></nav>
           <button type="button" class="text-button" id="show-past-numbers" hidden>Past numbers</button>
         </div>
       </section>
@@ -382,8 +431,8 @@
   </dialog>
 
   <dialog class="modal" id="unsaved-modal" aria-labelledby="unsaved-title">
-    <div class="modal-header"><div><h2 id="unsaved-title">Discard these changes?</h2><p>Your unsaved edits will be lost if you discard them.</p></div></div>
-    <div class="modal-footer"><div><button type="button" class="button button-quiet" id="keep-editing" autofocus>No, keep editing</button><button type="button" class="button button-danger" id="discard-edits">Yes, discard changes</button></div></div>
+    <div class="modal-header"><div><h2 id="unsaved-title">Keep your unfinished edits?</h2><p>Save a working draft on this computer to continue later. Excel and saved PDFs will stay unchanged.</p></div></div>
+    <div class="modal-footer"><div><button type="button" class="button button-quiet" id="keep-editing" autofocus>Keep editing</button><button type="button" class="button button-quiet" id="discard-edits">Discard changes</button><button type="button" class="button button-primary" id="save-working-and-close">Save for later</button></div></div>
   </dialog>
 
   <dialog class="modal" id="draft-recovery-modal" aria-labelledby="draft-recovery-title">

@@ -29,6 +29,19 @@ def _day(value):
         return parse_date(value)
 
 
+def _can_send(row):
+    if status_value(row.get('certificate_status')) not in {'generated', 'generated_manual'}:
+        return False
+    if row.get('pdf_missing') or row.get('issue_code') == 'pdf_unavailable':
+        return False
+    # Reports saved before issue_code was available expose these messages only.
+    return not (row.get('system_alert') and str(row.get('detail', '')).startswith((
+        'The external PDF could not be matched',
+        'The externally created PDF linked to this completed inward is missing',
+        'The PDF is missing, but Excel could not be changed to Ready',
+    )))
+
+
 def build_analytics(rows, history, *, period='month', plant='all', today=None, scan_complete=True, saved_pdfs=()):
     if period not in {'today', 'week', 'month', 'quarter'}:
         raise ValueError('Choose a valid analytics period.')
@@ -39,7 +52,8 @@ def build_analytics(rows, history, *, period='month', plant='all', today=None, s
              'month': today.replace(day=1), 'quarter': today - timedelta(days=89)}[period]
     span = (today - start).days + 1
     previous_start, previous_end = start - timedelta(days=span), start - timedelta(days=1)
-    rows = [r for r in rows if (r.get('plant') in {'plant1', 'plant2'} or r.get('source_kind') == 'manual') and r.get('source_kind') != 'system']
+    rows = [r for r in rows if (r.get('plant') in {'plant1', 'plant2'} or r.get('source_kind') == 'manual') and r.get('source_kind') != 'system'
+            and not r.get('historical_archive')]
     all_rows = rows
     rows = [r for r in rows if plant == 'all' or r.get('plant') == plant]
     # CODs are global. Corrections retain the same identity, even across paths.
@@ -117,10 +131,11 @@ def build_analytics(rows, history, *, period='month', plant='all', today=None, s
                   if e['inward_date'] and e['inward_date'] <= e['date']]
     pending = [r for r in rows if status_value(r.get('certificate_status')) not in ISSUED | {'na'}]
     ready = [r for r in pending if status_value(r.get('certificate_status')) == 'ready'
-             and not r.get('issuance_blocked') and not r.get('record_identity_conflict')
+             and not r.get('issuance_blocked') and not r.get('record_identity_conflict') and not r.get('duplicate_serial_number')
              and not r.get('system_alert') and r.get('outcome') != 'needs_review'
-             and not any(not re.match(r'^Excel is open or in use\. Showing its saved contents', str(w), re.I)
-                         for w in r.get('warnings', []))]
+             and not any(not re.match(r'^Excel is open or in use\. Showing its saved contents'
+                                  r'|^Reference .+ (?:already appears in|is also used by) ', str(w).strip(), re.I)
+                         for w in (r.get('warnings') or []))]
     aged = [r for r in pending if not r.get('destruction_source')]
     age_counts = Counter()
     for row in aged:
@@ -159,7 +174,7 @@ def build_analytics(rows, history, *, period='month', plant='all', today=None, s
                     'received': sum(r.get('plant') == key for r in received)}
                    for key, label in (('plant1', 'Plant 1'), ('plant2', 'Plant 2')) if plant in {'all', key}],
         'queue': {'ready': len(ready), 'attention': len(pending) - len(ready),
-                  'to_send': sum(status_value(r.get('certificate_status')) in {'generated', 'generated_manual'} for r in rows),
+                  'to_send': sum(_can_send(r) for r in rows),
                   'destruction': sum(r.get('destruction_requested') is not False and r.get('certificate_type') == 'destruction'
                                      and status_value(r.get('certificate_status')) not in {'completed', 'na'} for r in rows),
                   'overdue': age_counts['31+']},

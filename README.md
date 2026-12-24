@@ -76,27 +76,29 @@ When an inward's HDD certificate is generated, its number and date are written o
 
 COD No and COD Date stay in separate cells so they can hold both certificate numbers and dates. Refresh removes the internal borders within each inward. Consolidated registers also use a white fill to hide Excel gridlines in these two columns.
 
-The **Dashboard** shows certificates created for the selected dates, today's
-count and this week's count, inwards received, and typical days from inward to
-first PDF. A single daily line shows the selected dates, including in the
-90-day view. The top card separately labels the previous period's total. Certificate
-types are **Recycling, Data destruction, Siemens and Sita**, with a separate
-plant comparison. Plant and date filters apply to these charts and totals.
-Ready to create, Check details, PDFs to send, pending HDD certificates and
-entries waiting over 30 days open the matching work list; these pending counts
-cover all dates. Large numbers and labels of at least 16px keep the wide desktop
-view readable. Loading errors offer Try again and hide stale counts.
+The **Dashboard** opens with today's count and the count since Monday.
+Choose a plant to filter the entire dashboard. **Work to do** covers all dates.
+Choose a count to open the matching Companies list. A company can appear in
+multiple groups, for example Ready to create and Over 30 days. **PDFs to send**
+excludes files flagged as missing or unavailable.
+
+**Certificate activity** has a separate date filter. It shows new certificates,
+inwards received, reissues and median days from inward to first PDF.
+The comparison uses the same number of days immediately before the selected
+period. Turn on **Compare with previous period** to see both lines. Recent
+activity shows the last four creations and reissues recorded by the app for
+the selected dates and plant.
 Hover over the chart to see one date and the number of certificates created that
 day. Arrow keys, Home and End read the chart when it has keyboard focus. Plant
 cards and certificate-type bars show their counts and shares on hover or focus.
-Click a plant card to filter the dashboard; click the selected plant again to
-show both plants. Escape dismisses an open popup.
+Click a plant card to filter the dashboard. Click the selected plant again to
+show all records. Escape dismisses an open popup.
 
 Saved PDFs with no inward or app record are included using their certificate
 issue dates and type. The `_HDD.pdf` ending identifies data destruction (older lowercase names are also recognised). A PDF's
 copy/modified date is never treated as its certificate date. The app counts each
 COD once across history, records and folder copies. Unknown dates/types produce
-a short message. PDFs with no known plant contribute to **Both plants** and are
+a short message. PDFs with no known plant contribute to **All records** and are
 listed as having no plant, rather than being assigned to a plant by guesswork.
 Imported PDFs never create an inward or an assumed sending status. Dashboard
 reads do not change Excel, create PDFs or allocate numbers. There is no export
@@ -272,7 +274,7 @@ Setup uses `App/requirements.lock.txt` for reproducible package versions. `pypdf
 
 The everyday flow is **find company → check preview → create PDF**. Editing is optional; previews update automatically and never reserve a number or write an Excel row. Issues appear as readable cards: a short heading, what will happen and **What to do**. Duplicate COD warnings show the old and replacement numbers. Company rows show short issue labels. Preview, confirmation, file alerts and accepted history warnings use the same wording. **Original details** retains the complete technical message and filenames; unfamiliar issues remain visible in full. Exact before/after changes appear beside the preview and in the Excel save prompt. The success screen shows the actual issued number, with **Open PDF**, **Open folder**, **Create another** and optional filename details.
 
-Working edits autosave in this browser on this computer. Cancel asks only whether to discard changes; No returns to editing and Yes discards them. Reopening after an interruption offers recovery. These browser edits do not change Excel or reserve a COD. Clear browser data only after finishing them. Custom certificates can also be saved to the local register without creating a PDF.
+Working edits autosave in this browser on this computer. When closing a changed edit window, choose **Save for later**, **Keep editing**, or **Discard changes**. Opening the same certificate offers its saved draft. Drafts are separate for each connected workbook and plant. If the source record changed, the app preserves the draft for review and blocks issuance from stale details. These edits do not change Excel or reserve a COD. Clear browser data only after finishing them. Custom certificates can also be saved to the local register without creating a PDF.
 
 Success feedback appears after saving. Errors stay visible until dismissed. After a lost connection, **Check connection** rereads saved state without repeating creation or saving again; the open form is preserved. Check Saved certificates before retrying an uncertain creation. Settings recovery rereads committed preferences while keeping pending inputs.
 

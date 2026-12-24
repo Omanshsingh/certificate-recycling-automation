@@ -30,6 +30,7 @@ class Node {
   closest() { return null; }
   getBoundingClientRect() { return {left:10,right:100,top:10,bottom:100}; }
   focus() { this.focused = true; }
+  scrollIntoView(options) { this.scrolled = options; }
   setCustomValidity(message) { this.validationMessage = message; }
   checkValidity() { return !this.validationMessage; }
   reportValidity() { return this.checkValidity(); }
@@ -86,7 +87,7 @@ function harness(options = {}) {
       return options.fetch ? options.fetch(endpoint, init) : {ok:true,json:async () => ({workspace_revision:'revision-2'})};
     }});
   const ui = vm.runInContext(`${source}\n({app, stateLabel, statusClass, nextStep, matches, makeActions, makeClientCell, makeDetailRow, renderFolderInventory, simpleWarning, readableNumber, detailsBody, materialWeightTotal, updateMaterialWeightTotal, renderMaterialRows, visiblePage, pastCertificateNumbers, certificateFileTitle, showSavedFile, renderPastNumbers, api, fieldDifferences, renderChangeSummary, editorDirty, saveWorkingDraft, saveDraft, readWorkingDraft, clearWorkingDraft, offerDraftRecovery, restoreWorkingDraft, requestDetailsClose, finishDraftClose, certificateUrl, showGenerationSuccess, submitGeneration, bulkGenerationPayload, openBulkGeneration, startBulkGeneration, renderEditorSummary, setEditorMode, validateEditor, openDetails, beginIssuedCertificateCorrection, renderIssuedChangeReview, openIssuedChangeReview, resolveIssuedExcelChanges, saveDetails, showWarnings, confirmWarnings, pickAnnexure, previewDetails, toggleFullPdfPreview, backupAction, openBackupRestore, restoreBackup, historyDifferences, loadHistory, showHistoryDetail, invalidatePreview, confirmAction, settleActionConfirmation, handleAction, wire, stopApp, summarize})`, context);
-  Object.assign(ui, vm.runInContext('({savedFilePlant, savedFileUrl, savedFileMatches, setWorkspaceView, resetRecordFilters, nextWorkbookId, suggestWorkbookId, printedWeight, updatePrintedWeight, schedulePreview, saveSettings, settingsValues, openSettings, requestSettingsClose, returnFromWarnings, toast, makeStatus, reconnectDashboard, saveExcelChoice, renderTemplateEditor})',context));
+  Object.assign(ui, vm.runInContext('({dashboardWorkCounts, savedFilePlant, savedFileUrl, savedFileMatches, setWorkspaceView, resetRecordFilters, nextWorkbookId, suggestWorkbookId, printedWeight, updatePrintedWeight, schedulePreview, saveSettings, settingsValues, openSettings, requestSettingsClose, returnFromWarnings, toast, makeStatus, reconnectDashboard, saveExcelChoice, renderTemplateEditor, jumpToListPage})',context));
   Object.assign(ui, vm.runInContext('({startInlineEdit, finishInlineEdit, syncWorkbookChanges, setState, renderWorkbookIssues, refreshState, pollReminderReview})',context));
   Object.assign(ui, vm.runInContext('({saveClient, materialValues, duplicateSerialNumber, compareRows})',context));
   Object.assign(ui, vm.runInContext('({excelTarget, openClientInExcel})',context));
@@ -901,6 +902,109 @@ test('The dashboard inward-date drilldown shows only matching inwards for its pl
   assert.deepEqual(Array.from(h.ui.app.filtered, item=>item.row.sn),['1','2']);
 });
 
+function dashboardHarness(fetch) {
+  const h = harness({fetch});
+  h.context.URLSearchParams = URLSearchParams;
+  h.context.document.getElementById = id => h.controls.get('#'+id);
+  h.context.document.addEventListener = () => {};
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/analytics.js'),'utf8'),h.context);
+  h.controls.get('#analytics-plant').value = 'all';
+  h.controls.get('#analytics-period').value = 'month';
+  return h;
+}
+
+test('Dashboard waits for a checked list and never substitutes zero for an unavailable company list', async () => {
+  const h = dashboardHarness();
+  const dashboard = h.window.CertificateAnalytics;
+  await dashboard.load();
+  assert.equal(h.controls.get('#analytics-content').hidden,true);
+  assert.match(text(h.controls.get('#analytics-message')),/Refresh/);
+  h.ui.setState({rows:[],awaiting_workbooks:true});
+  await dashboard.load();
+  assert.match(text(h.controls.get('#analytics-message')),/Checking the connected Excel files/);
+  assert.equal(h.controls.get('#analytics-calendar').hidden,true);
+  assert.equal(h.requests.length,0);
+});
+
+test('Changing plant hides previous counts and ignores a late response from the other plant', async () => {
+  const replies = [];
+  const h = dashboardHarness(()=>new Promise(resolve=>replies.push(resolve)));
+  h.ui.setState({rows:[]});
+  const dashboard = h.window.CertificateAnalytics;
+  const content = h.controls.get('#analytics-content');
+  const error = message=>({ok:false,headers:{get:()=>'application/json'},json:async()=>({error:message})});
+  const first = dashboard.load();
+  h.controls.get('#analytics-plant').value = 'plant2';
+  const second = dashboard.load();
+  assert.equal(h.requests[0].signal.aborted,true);
+  assert.match(h.requests[1].endpoint,/plant=plant2/);
+  assert.equal(content.inert,true);
+  assert.equal(h.controls.get('#analytics-calendar').hidden,true);
+  replies[1](error('Plant 2 unavailable'));
+  await second;
+  replies[0](error('Plant 1 unavailable'));
+  await first;
+  assert.equal(content.hidden,true);
+  assert.equal(content.inert,false);
+  assert.equal(h.controls.get('#analytics-workspace').getAttribute('aria-busy'),'false');
+  assert.match(text(h.controls.get('#analytics-message')),/Plant 2 unavailable.*Try again/);
+  assert.equal(h.timers.size,0);
+});
+
+test('Dashboard counts open exactly the matching Companies, even after another search', () => {
+  const {ui,controls} = harness();
+  ui.wire();
+  const asOf = '2026-12-01';
+  const rows = [
+    {warnings:['Excel is open or in use. Showing its saved contents.']},
+    {warnings:['Reference 81 already appears in another PDF.']},
+    {issuance_blocked:true}, {duplicate_serial_number:true}, {warnings:['Check weight']},
+    {certificate_status:'generated'}, {certificate_status:'Generated Externally'},
+    {certificate_status:'generated',pdf_missing:true},
+    {certificate_status:'generated',issue_code:'pdf_unavailable'},
+    {certificate_status:'N/A'}, {certificate_status:'Sent'},
+    {certificate_type:'destruction',destruction_source:{sn:'1'},certificate_status:'alert'},
+    {plant:'plant2'}, {plant:'plant2',certificate_status:'generated'},
+  ].map((row,i)=>({plant:'plant1',sn:String(i+1),supplier:'Company '+i,
+    inward_date:i===0?'2026-11-01':'2026-10-31',certificate_status:'ready',...row}));
+  ui.setState({rows});
+  const statuses = {ready:'ready',attention:'pending_review',to_send:'awaiting_send',
+    destruction:'destruction_pending',overdue:'overdue_unissued'};
+  for (const [plant,expected] of Object.entries({
+    plant1:[2,4,2,1,4], plant2:[1,0,1,0,1], all:[3,4,3,1,5],
+  })) {
+    controls.get('#analytics-plant').value = plant;
+    const counts = ui.dashboardWorkCounts(plant,asOf);
+    assert.deepEqual(Object.keys(statuses).map(key=>counts[key]),expected,plant);
+    for (const [key,status] of Object.entries(statuses)) {
+      controls.get('#search').value = 'unrelated';
+      controls.get('#analytics-workspace').dispatch('analytics:review',
+        {detail:{status,asOf,type:key==='destruction'?'destruction':'all'}});
+      assert.equal(ui.app.filtered.length,counts[key],plant+' '+key);
+    }
+  }
+});
+
+test('Saved certificate navigation moves one page per click and keeps the size control accessible', () => {
+  const {ui,controls} = harness();
+  ui.wire();
+  ui.app.state.certificate_inventory = {entries:Array.from({length:31},(_,i)=>({
+    path:'Certificates/'+i+'_Client.pdf',present:true,cods:[String(i)],
+  }))};
+  ui.renderFolderInventory();
+  controls.get('#saved-files-next').dispatch('click');
+  assert.equal(ui.app.savedFilesPage,2);
+  controls.get('#saved-files-next').dispatch('click');
+  assert.equal(ui.app.savedFilesPage,3);
+  controls.get('#saved-files-previous').dispatch('click');
+  assert.equal(ui.app.savedFilesPage,2);
+  controls.get('#saved-file-page-size').value = '50';
+  controls.get('#saved-file-page-size').dispatch('change');
+  assert.equal(ui.app.savedFilesPage,1);
+  assert.equal(controls.get('#folder-inventory-files').children.length,31);
+  assert.equal(controls.get('#saved-file-pages').hidden,false);
+});
+
 const duplicateIssueExamples = [
   'COD 0365 is already recorded in certificate PDF history (0365_Dummy Client 2_Pune_1.pdf). If you continue, new automatic COD 0393 will be used; existing PDFs will not be overwritten.',
   'Reference DUMMY-REF-1002 already appears in 0365_Dummy Client 2_Pune_1.pdf. This may be the same inward or an already-created certificate. Review it; continuing keeps this reference unchanged.',
@@ -1424,7 +1528,19 @@ test('Pages keep all rows accessible without a wall of 42 entries', () => {
   assert.equal(last.page,5); assert.equal(last.rows.length,2); assert.equal(last.rows[0],40);
   assert.equal(ui.visiblePage(items,-1).page,1);
   assert.equal(ui.visiblePage([],1).rows.length,0);
+  assert.equal(ui.visiblePage(items,1,25).rows.length,25);
+  assert.equal(ui.visiblePage(items,99,25).rows.length,17);
+  assert.equal(ui.visiblePage(items,99,100).pages,1);
   assert.equal(items.length,42);
+});
+
+test('Page navigation accepts a direct page and marks invalid page input', () => {
+  const h = harness(); const input = h.controls.get('#company-page-input');
+  vm.runInContext('render = () => {};',h.context);
+  input.value = '7'; h.ui.jumpToListPage(input,'companies');
+  assert.equal(h.ui.app.page,7); assert.equal(h.controls.get('#queue-title').scrolled.behavior,'smooth');
+  input.value = '0'; h.ui.jumpToListPage(input,'companies');
+  assert.equal(input.attributes['aria-invalid'],'true'); assert.equal(input.focused,true);
 });
 test('Past numbers deduplicate padded IDs and exclude numbers on current PDFs', () => {
   const {ui} = harness();
@@ -1654,72 +1770,124 @@ test('Workbook drafts cannot follow a reused serial into a different register or
   assert.equal(h.ui.readWorkingDraft(), null);
 });
 
-test('Working drafts remain local and can be recovered without a backend write', () => {
-  const h = harness(); const form = editing(h); form.values.supplier = 'Draft company';
-  h.ui.wire();
-  assert.equal(h.ui.editorDirty(),true); assert.equal(h.ui.saveWorkingDraft(),true);
-  const saved = h.ui.readWorkingDraft();
-  assert.equal(saved.values.supplier,'Draft company'); assert.equal(saved.editor.workspaceRevision,'revision-1');
-  assert.equal(saved.editor.baseline.details.supplier,'Acme');
-  assert.equal(saved.values.plant,'plant1'); assert.equal(h.requests.length,0);
-  assert.equal(h.ui.requestDetailsClose(),false); assert.equal(h.controls.get('#unsaved-modal').open,true);
-  h.controls.get('#keep-editing').dispatch('click');
-  assert.equal(h.controls.get('#details-modal').open,true); assert.equal(h.controls.get('#unsaved-modal').open,false);
-  assert.equal(h.ui.readWorkingDraft().values.supplier,'Draft company');
-  h.controls.get('#details-modal').close();
-  assert.equal(h.ui.offerDraftRecovery(),true); assert.equal(h.controls.get('#draft-recovery-modal').open,true);
-  assert.equal(h.requests.length,0);
-});
+function draftFixture(h, plant = 'plant1', sn = '1001', supplier = 'Acme') {
+  const row = {source_kind:'workbook', plant, sn, supplier, inward_date:'2026-10-10',
+    file:plant === 'plant1' ? 'First.xlsx' : 'Second.xlsx', sheet:'Register', certificate_status:'ready'};
+  const form = editing(h);
+  h.ui.app.settings.workbook_paths = ['First.xlsx','Second.xlsx'];
+  h.ui.app.state.rows = [row];
+  Object.assign(h.ui.app.editor, {sourceRow:row, sourcePlant:plant, sourceSn:sn, reviewEdits:true,
+    draftKey:vm.runInContext('workingDraftIdentity',h.context)(row)});
+  return {row, form};
+}
 
-test('Draft restoration restores data and revision with zero network mutations', async () => {
-  const h = harness(); const form = editing(h); form.values.supplier = 'Recovered company';
-  form.values.item = 'Laptops'; form.values.weight = '21';
-  form.values.material_1_item = 'Monitors'; form.values.material_1_weight = '12';
-  h.ui.app.editor.touched.add('supplier'); h.ui.saveWorkingDraft();
-  h.controls.get('#details-modal').close(); h.ui.offerDraftRecovery();
+test('Working drafts stay local and reopen only for the selected certificate', async () => {
+  const h = harness(); const {row,form} = draftFixture(h);
+  form.values.supplier = 'Draft company'; h.ui.wire();
+  assert.equal(h.ui.saveWorkingDraft(),true);
+  assert.equal(h.ui.requestDetailsClose(),false);
+  h.controls.get('#save-working-and-close').dispatch('click');
+  assert.equal(h.controls.get('#details-modal').open,false);
+  assert.equal(h.requests.length,0);
+  assert.equal(h.ui.offerDraftRecovery({...row, plant:'plant2', file:'Second.xlsx'},true),false);
+  assert.equal(h.ui.offerDraftRecovery(row,true),true);
   vm.runInContext('updateSourceControls = () => {}; renderTemplateEditor = () => {}; invalidatePreview = () => {};',h.context);
-  form.values.supplier = 'Other company'; h.ui.app.workspaceRevision = 'revision-999';
+  form.values.supplier = 'Other company';
   await h.ui.restoreWorkingDraft();
-  assert.equal(form.values.supplier,'Recovered company');
-  assert.equal(h.ui.app.editor.workspaceRevision,'revision-1');
-  assert.equal(h.ui.app.editor.touched.has('supplier'),true);
-  assert.equal(h.ui.app.materialRows.length,2);
-  assert.equal(h.ui.app.materialRows[1].inputs.item.value,'Monitors');
-  assert.equal(h.ui.app.materialRows[1].inputs.weight.value,'12');
-  assert.equal(h.controls.get('#details-modal').open,true); assert.equal(h.ui.editorDirty(),true);
+  assert.equal(form.values.supplier,'Draft company');
+  assert.equal(h.controls.get('#details-modal').open,true);
   assert.equal(h.requests.length,0);
 });
 
-test('Discarding startup recovery stays on the dashboard without opening a blank editor', () => {
-  const h = harness(); const form = editing(h); form.values.supplier = 'Startup draft';
-  h.ui.saveWorkingDraft(); h.controls.get('#details-modal').close(); h.ui.wire();
-  h.ui.offerDraftRecovery();
-  assert.equal(h.ui.app.draftRecovery.resumeEditor,false);
-  assert.match(h.controls.get('#draft-recovery-description').textContent,/discard it to stay on the dashboard/);
+test('Separate plant and workbook drafts do not overwrite or discard each other', () => {
+  const h = harness(); const {row,form} = draftFixture(h);
+  form.values.supplier = 'First draft'; h.ui.saveWorkingDraft();
+  const second = {...row,plant:'plant2',file:'Second.xlsx'};
+  h.ui.app.editor.draftKey = vm.runInContext('workingDraftIdentity',h.context)(second);
+  form.values.supplier = 'Second draft'; h.ui.saveWorkingDraft();
+  assert.equal(h.ui.readWorkingDraft().values.supplier,'Second draft');
+  h.ui.clearWorkingDraft();
+  assert.equal(h.ui.offerDraftRecovery(second,true),false);
+  assert.equal(h.ui.offerDraftRecovery(row,true),true);
+  assert.equal(h.ui.app.draftRecovery.draft.values.supplier,'First draft');
+  assert.equal(h.requests.length,0);
+});
+
+test('A changed Excel source blocks issuing a recovered draft', async () => {
+  const h = harness(); const {row,form} = draftFixture(h);
+  form.values.supplier = 'Draft company'; h.ui.saveWorkingDraft();
+  h.controls.get('#details-modal').close();
+  const changed = {...row, location:'Changed city'};
+  h.ui.app.state.rows = [changed];
+  assert.equal(h.ui.offerDraftRecovery(changed,true),true);
+  vm.runInContext('updateSourceControls = () => {}; renderTemplateEditor = () => {}; invalidatePreview = () => {};',h.context);
+  await h.ui.restoreWorkingDraft();
+  assert.match(h.ui.app.editor.identityIssue,/Excel inward changed/);
+  assert.equal(form.values.supplier,'Draft company');
+  assert.equal(h.requests.length,0);
+});
+
+test('Saving for later keeps the editor open if browser storage fails', () => {
+  const h = harness(); const {form} = draftFixture(h);
+  form.values.supplier = 'Unsaved'; h.ui.wire(); h.ui.requestDetailsClose();
+  vm.runInContext('localStorage.setItem = () => { throw new Error("quota"); };',h.context);
+  h.controls.get('#save-working-and-close').dispatch('click');
+  assert.equal(h.controls.get('#details-modal').open,true);
+  assert.equal(form.values.supplier,'Unsaved');
+  assert.equal(h.requests.length,0);
+});
+
+test('Discarding recovery removes only the selected draft and opens the requested record', () => {
+  const h = harness(); const {row,form} = draftFixture(h);
+  form.values.supplier = 'Previous draft'; h.ui.saveWorkingDraft();
+  h.controls.get('#details-modal').close(); h.ui.wire();
+  assert.equal(h.ui.offerDraftRecovery(row,true,true),true);
   vm.runInContext('globalThis.editorRequests = []; openDetails = (...args) => editorRequests.push(args);',h.context);
   h.controls.get('#discard-working-draft').dispatch('click');
-  assert.equal(h.ui.readWorkingDraft(),null); assert.equal(h.ui.app.draftRecovery,null);
-  assert.equal(h.controls.get('#draft-recovery-modal').open,false);
-  assert.equal(h.controls.get('#details-modal').open,false); assert.equal(h.context.editorRequests.length,0);
+  assert.equal(h.context.editorRequests.length,1);
+  assert.equal(h.context.editorRequests[0][0],row);
+  assert.equal(h.context.editorRequests[0][1],true);
+  assert.equal(h.ui.readWorkingDraft(),null);
+});
+
+test('Opening Review & edit offers the saved draft before initializing a new editor', async () => {
+  const h = harness(); const {row,form} = draftFixture(h);
+  form.values.supplier = 'Unfinished correction'; h.ui.saveWorkingDraft();
+  h.controls.get('#details-modal').close();
+  await h.ui.openDetails(row, false, true);
+  assert.equal(h.controls.get('#draft-recovery-modal').open,true);
+  assert.equal(h.controls.get('#details-modal').open,false);
+  assert.equal(h.ui.app.draftRecovery.draft.values.supplier,'Unfinished correction');
   assert.equal(h.requests.length,0);
 });
 
-test('When restore prompts are enabled, discarding the old draft opens the requested editor', async () => {
-  for (const action of ['new','details','edit-details']) {
-    const h = harness({showRestoreOptions:true}); const form = editing(h); form.values.supplier = 'Previous draft';
-    h.ui.saveWorkingDraft(); h.controls.get('#details-modal').close(); h.ui.wire();
-    const row = {supplier:'Selected company',plant:'plant2',sn:'2001'}; h.ui.app.state.rows = [row];
-    if (action === 'new') h.controls.get('#new-button').dispatch('click');
-    else await h.ui.handleAction({dataset:{index:'0',action}});
-    assert.equal(h.ui.app.draftRecovery.resumeEditor,true);
-    vm.runInContext('globalThis.editorRequests = []; openDetails = (...args) => editorRequests.push(args);',h.context);
-    h.controls.get('#discard-working-draft').dispatch('click');
-    assert.equal(h.context.editorRequests.length,1);
-    const [selected, skipRecovery, startEditing] = h.context.editorRequests[0];
-    assert.equal(selected,action === 'new' ? null : row); assert.equal(skipRecovery,true);
-    assert.equal(startEditing || false,action === 'edit-details');
-    assert.equal(h.ui.readWorkingDraft(),null); assert.equal(h.requests.length,0);
-  }
+test('A reused SR in a connected workbook cannot silently adopt another client’s draft', async () => {
+  const h = harness(); const {row,form} = draftFixture(h);
+  form.values.supplier = 'Old correction'; h.ui.saveWorkingDraft();
+  h.controls.get('#details-modal').close();
+  const replacement = {...row,supplier:'Different client',inward_date:'2026-11-01'};
+  h.ui.app.state.rows = [replacement];
+  h.ui.offerDraftRecovery(replacement,true);
+  vm.runInContext('updateSourceControls = () => {}; renderTemplateEditor = () => {}; invalidatePreview = () => {};',h.context);
+  await h.ui.restoreWorkingDraft();
+  assert.match(h.ui.app.editor.identityIssue,/Excel inward changed/);
+  assert.equal(form.values.supplier,'Old correction');
+  assert.equal(h.requests.length,0);
+});
+
+test('A legacy draft is offered only to its matching record and migrates on save', async () => {
+  const h = harness(); const {row,form} = draftFixture(h);
+  h.ui.app.editor.draftKey = 'ecoreco.certificate.working-draft.v1';
+  form.values.supplier = 'Legacy correction'; h.ui.saveWorkingDraft();
+  h.controls.get('#details-modal').close();
+  assert.equal(h.ui.offerDraftRecovery({...row,sn:'9999'},true),false);
+  assert.equal(h.ui.offerDraftRecovery(row,true),true);
+  vm.runInContext('updateSourceControls = () => {}; renderTemplateEditor = () => {}; invalidatePreview = () => {};',h.context);
+  await h.ui.restoreWorkingDraft();
+  assert.equal(h.ui.saveWorkingDraft(),true);
+  assert.equal(h.ui.readWorkingDraft().values.supplier,'Legacy correction');
+  assert.equal(h.ui.readWorkingDraft('ecoreco.certificate.working-draft.v1'),null);
+  assert.equal(h.requests.length,0);
 });
 
 test('Yes discards edits; failure to clear local draft keeps the editor open', () => {
@@ -2862,7 +3030,7 @@ test('Older inactive weight drafts show the effective source weight without appl
   assert.equal(h.ui.detailsBody(form).details.certificate_weight,undefined);
   assert.equal(h.ui.saveWorkingDraft(),true);
   assert.equal(h.ui.readWorkingDraft().values.certificate_weight,'8.5');
-  h.ui.offerDraftRecovery(); form.values.certificate_weight = '';
+  h.ui.app.draftRecovery = {draft:h.ui.readWorkingDraft()}; form.values.certificate_weight = '';
   vm.runInContext('updateSourceControls = () => {}; renderTemplateEditor = () => {};',h.context);
   await h.ui.restoreWorkingDraft();
   assert.equal(String(form.values.certificate_weight),'15');

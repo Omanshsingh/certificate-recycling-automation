@@ -81,6 +81,21 @@ class AnalyticsTests(TestCase):
         self.assertEqual(result['queue'],{'ready':3,'attention':2,'to_send':2,'destruction':1,'overdue':1})
         self.assertEqual(next(x['count'] for x in result['ageing'] if x['label']=='unknown'),2)
 
+    def test_queue_excludes_archives_and_unavailable_pdfs_and_separates_routine_notices(self):
+        rows = [row('1', warnings=['Reference 981 already appears in another PDF.']),
+                row('2', duplicate_serial_number=True),
+                dict(row('3'), certificate_status='Generated', pdf_missing=True),
+                dict(row('4'), certificate_status='Generated Externally', issue_code='pdf_unavailable'),
+                dict(row('5'), certificate_status='Generated', system_alert=True,
+                     detail='The external PDF could not be matched.'),
+                dict(row('6'), certificate_status='Generated'),
+                dict(row('7'), historical_archive=True, certificate_status='completed',
+                     certificate_date='2026-10-03', certificate_no='9900')]
+        result = self.build(rows)
+        self.assertEqual(result['queue'], {'ready':1, 'attention':1, 'to_send':1, 'destruction':0, 'overdue':0})
+        self.assertEqual(result['totals']['received'], 6)
+        self.assertEqual(result['totals']['generated'], 0)
+
     def test_plant_scope_applies_to_calendar_types_queue_and_history(self):
         result = self.build([row(),dict(row('2'),plant='plant2')], [event('1'),event('2',plant='plant2')],plant='plant2')
         self.assertEqual(result['calendar']['today'],1)

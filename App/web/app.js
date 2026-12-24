@@ -1,6 +1,6 @@
 const $ = (selector, parent = document) => parent.querySelector(selector);
 const app = { state: { rows: [] }, settings: {}, filtered: [], templates: [], templatesLoaded: false,
-  editor: null, materialRows: [], page: 1, savedFilesPage: 1, workspaceView: 'records', previewRevision: 0, detailsBusy: false, destructionChoicePending: false, pendingConfirmation: null, toastTimer: null, savedFileEntry: null };
+  editor: null, materialRows: [], page: 1, companyPageSize:10, savedFilesPage: 1, savedFilesPageSize:10, workspaceView: 'records', previewRevision: 0, detailsBusy: false, destructionChoicePending: false, pendingConfirmation: null, toastTimer: null, savedFileEntry: null };
 const templateNames = { standard: 'Recycling', sita: 'International', siemens: 'Medical', destruction: 'Data Destruction' };
 const commonTemplateKeys = new Set(['supplier', 'location', 'inward_date', 'certificate_weight', 'form6', 'reference', 'cod_no', 'cod_date']);
 const revisionEndpoints = new Set(['/api/create', '/api/generate', '/api/manual/save', '/api/manual/generate', '/api/manual/complete', '/api/complete', '/api/backup/restore', '/api/clients/add', '/api/clients/update', '/api/clients/followup', '/api/clients/resolve-issued-changes', '/api/clients/remove-preview', '/api/clients/remove', '/api/destruction/request']);
@@ -13,7 +13,27 @@ revisionEndpoints.add('/api/certificates/save-upload-details');
 function hasInward(row) { return row && !row.historical_archive && !isManual(row) && ['plant1','plant2'].includes(row.plant) && String(row.sn || '').trim(); }
 function missingFollowup(row) { return hasInward(row) ? Object.keys(followupFields).filter(key => !String(row[key] || '').trim()) : []; }
 const workingDraftKey = 'ecoreco.certificate.working-draft.v1';
-const showWorkingDraftRecovery = false;
+const showWorkingDraftRecovery = true;
+const workingDraftPrefix = 'ecoreco.certificate.working-draft.v2.';
+
+// Workbook paths distinguish registers even when their plant and SN match.
+// The saved source snapshot is also checked before a recovered edit can be used.
+function workingDraftIdentity(row) {
+  if (!row) return workingDraftPrefix + 'new';
+  if (isManual(row)) return row.record_id ? workingDraftPrefix + 'manual.' + encodeURIComponent(row.record_id) : null;
+  const plant = row.plant;
+  const path = row.file || app.settings.workbook_paths?.[plant === 'plant2' ? 1 : 0];
+  if (!['plant1','plant2'].includes(plant) || row.sn == null || !path) return null;
+  return workingDraftPrefix + 'workbook.' + encodeURIComponent(JSON.stringify([
+    String(path).replaceAll(String.fromCharCode(92), '/').toLowerCase(), plant, String(row.sn).trim()
+  ]));
+}
+
+function activeWorkingDraftKey() {
+  if (app.draftRecovery?.key) return app.draftRecovery.key;
+  if (app.editor && Object.hasOwn(app.editor, 'draftKey')) return app.editor.draftKey;
+  return workingDraftKey;
+}
 const fieldLabels = { plant: 'Plant', source_kind: 'Use details from', certificate_type: 'Certificate type', case_id: 'SN', supplier: 'Company name', location: 'City', inward_date: 'Received date', certificate_weight: 'Certificate Weight (kg)', item: 'Item description', items: 'Materials and weights', quantity: 'Quantity', per_piece_weight: 'Per piece weight (kg)', weight: 'Inward weight (kg)', form6: 'Form 6 number', reference: 'Reference number', cod_no: 'Certificate number', cod_date: 'Certificate date', starting_cod:'Starting COD number' };
 Object.assign(fieldLabels, followupFields);
 function isManual(row) { return row.source_kind === 'manual'; }
@@ -582,14 +602,14 @@ function addMaterialRow() {
 function labelPlant(value) { return value === 'plant2' ? 'Plant 2' : value === 'plant1' ? 'Plant 1' : value === null || value === 'local' ? 'App only' : 'Setup'; }
 function stateOf(row) {
   const raw = String(row.certificate_status || 'blank').trim().toLowerCase().replace(/[\s-]+/g, '_');
-  return ({ created: 'generated', drafted: 'generated', sent: 'completed',
+  return ({ 'n/a':'na', created: 'generated', drafted: 'generated', sent: 'completed',
     check_details: 'alert', working_draft: 'alert', generated_externally: 'generated_manual',
     generated_manual: 'generated_manual' })[raw] || raw;
 }
 function hasWarnings(row) {
   return (Array.isArray(row.warnings) && row.warnings.length > 0)
     && row.warnings.some(warning => !isRoutineNotice(warning))
-    || (stateOf(row) === 'ready' && row.outcome === 'needs_review')
+    || (stateOf(row) === 'ready' && (row.outcome === 'needs_review' || Boolean(row.issuance_blocked) || Boolean(recordIdentityIssue(row))))
     || Boolean(row.system_alert);
 }
 function needsAttention(row) {
@@ -1311,7 +1331,8 @@ function setWorkspaceView(view) {
   if (analytics) {
     $('#page-title').textContent = 'Dashboard';
     $('#page-description').textContent = 'Your certificates and pending work.';
-    if (!app.loadingWorkspace) window.CertificateAnalytics?.load();
+    if (app.state.awaiting_workbooks) window.CertificateAnalytics?.reset?.();
+    else if (!app.loadingWorkspace) window.CertificateAnalytics?.load();
   }
 }
 
@@ -1819,7 +1840,7 @@ function renderFolderInventory() {
   filtered.sort((a, b) => sort === 'company' ? savedFileLabel(a).localeCompare(savedFileLabel(b), undefined, {numeric:true})
     : sort === 'number' ? currentFileNumbers(a).join(', ').localeCompare(currentFileNumbers(b).join(', '), undefined, {numeric:true})
       : Number(b.mtime_ns || 0) - Number(a.mtime_ns || 0) || savedFileLabel(a).localeCompare(savedFileLabel(b)));
-  const page = visiblePage(filtered, app.savedFilesPage);
+  const page = visiblePage(filtered, app.savedFilesPage, app.savedFilesPageSize);
   app.savedFilesPage = page.page;
   for (const entry of page.rows) {
     const item = element('li', 'saved-file');
@@ -1853,10 +1874,14 @@ function renderFolderInventory() {
     item.append(copy, actions);
     list.append(item);
   }
-  $('#saved-file-pages').hidden = page.pages === 1;
-  $('#saved-file-page-count').textContent = `Page ${page.page} of ${page.pages}`;
-  $('#saved-files-previous').disabled = page.page === 1;
-  $('#saved-files-next').disabled = page.page === page.pages;
+  $('#saved-file-pages').hidden = filtered.length <= 10 && app.savedFilesPageSize === 10;
+  $('#saved-file-page-count').textContent = `of ${page.pages}`;
+  $('#saved-file-page-input').removeAttribute('aria-invalid');
+  $('#saved-file-page-input').value = String(page.page);
+  $('#saved-file-page-input').max = String(page.pages);
+  $('#saved-file-page-size').value = String(app.savedFilesPageSize);
+  $('#saved-files-first').disabled = $('#saved-files-previous').disabled = page.page === 1;
+  $('#saved-files-last').disabled = $('#saved-files-next').disabled = page.page === page.pages;
   $('#saved-visible-count').textContent = filtered.length ? `${page.start + 1}–${page.start + page.rows.length} of ${filtered.length} PDFs` : 'No matching PDFs';
   updateSavedFilters();
   if (!filtered.length) {
@@ -2229,7 +2254,22 @@ function unavailableCertificatePdf(row) {
     || (row.system_alert && /^(?:The external PDF could not be matched|The externally created PDF linked to this completed inward is missing|The PDF is missing, but Excel could not be changed to Ready)/.test(row.detail || ''));
 }
 
-function matchesRecordFollowup(row, mode, state) {
+// Dashboard links and Companies use exactly the same filters and rows.
+function dashboardWorkCounts(plant, asOf) {
+  const counts = {ready:0, attention:0, destruction:0, to_send:0, overdue:0};
+  for (const row of app.state.rows) {
+    if (plant !== 'all' && row.plant !== plant) continue;
+    const state = stateOf(row);
+    if (state === 'ready' && !hasWarnings(row)) counts.ready++;
+    if (matchesRecordFollowup(row, 'pending_review', state)) counts.attention++;
+    if (matchesRecordFollowup(row, 'destruction_pending', state)) counts.destruction++;
+    if (matchesRecordFollowup(row, 'awaiting_send', state)) counts.to_send++;
+    if (matchesRecordFollowup(row, 'overdue_unissued', state, asOf)) counts.overdue++;
+  }
+  return counts;
+}
+
+function matchesRecordFollowup(row, mode, state, asOf = app.analyticsAsOf) {
   switch (mode) {
     case 'needs_inward_date':
       return hasInward(row) && !row.destruction_source && !normalizeDate(row.inward_date);
@@ -2250,7 +2290,7 @@ function matchesRecordFollowup(row, mode, state) {
     case 'overdue_unissued': {
       if (['generated', 'generated_manual', 'completed', 'na'].includes(state) || row.destruction_source) return false;
       const day = normalizeDate(row.inward_date);
-      const today = app.analyticsAsOf || new Date().toLocaleDateString('en-CA');
+      const today = asOf || new Date().toLocaleDateString('sv-SE');
       return Boolean(day) && (Date.parse(today) - Date.parse(day)) / 86400000 > 30;
     }
     default:
@@ -2569,11 +2609,61 @@ function makeDetailRow(row, index) {
   return tr;
 }
 
-function visiblePage(items, requested = 1) {
-  const pages = Math.max(1, Math.ceil(items.length / 10));
+function visiblePage(items, requested = 1, pageSize = 10) {
+  pageSize = Number.isInteger(Number(pageSize)) ? Math.max(1, Math.min(100, Number(pageSize))) : 10;
+  const pages = Math.max(1, Math.ceil(items.length / pageSize));
   const page = Math.max(1, Math.min(requested, pages));
-  const start = (page - 1) * 10;
-  return { rows: items.slice(start, start + 10), page, pages, start };
+  const start = (page - 1) * pageSize;
+  return { rows: items.slice(start, start + pageSize), page, pages, start, pageSize };
+}
+
+function jumpToListPage(input, list) {
+  const requested = Number(input.value);
+  if (!Number.isInteger(requested) || requested < 1) {
+    input.setAttribute('aria-invalid', 'true');
+    input.focus();
+    return;
+  }
+  input.removeAttribute('aria-invalid');
+  showListPage(list, requested);
+}
+
+function showListPage(list, requested) {
+  const companies = list === 'companies';
+  if (companies) {
+    app.page = requested;
+    app.expanded = null;
+    render();
+  } else {
+    app.savedFilesPage = requested;
+    renderFolderInventory();
+  }
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  $(companies ? '#queue-title' : '#folder-inventory-summary').scrollIntoView({
+    block:'start', behavior:reducedMotion ? 'instant' : 'smooth',
+  });
+}
+
+function wireListPages(list) {
+  const companies = list === 'companies';
+  const prefix = companies ? '#company-page-' : '#saved-file-page-';
+  const input = $(prefix + 'input');
+  const pageKey = companies ? 'page' : 'savedFilesPage';
+  for (const action of ['first', 'previous', 'next', 'last']) {
+    const button = $(companies ? '#' + action + '-page' : '#saved-files-' + action);
+    button.addEventListener('click', () => {
+      const target = {first:1, previous:app[pageKey]-1, next:app[pageKey]+1, last:Infinity};
+      showListPage(list, target[action]);
+    });
+  }
+  $(prefix + 'go').addEventListener('click', () => jumpToListPage(input, list));
+  input.addEventListener('keydown', event => {
+    if (event.key === 'Enter') { event.preventDefault(); jumpToListPage(input, list); }
+  });
+  $(prefix + 'size').addEventListener('change', event => {
+    app[companies ? 'companyPageSize' : 'savedFilesPageSize'] = Number(event.currentTarget.value) || 10;
+    showListPage(list, 1);
+  });
 }
 
 function render() {
@@ -2609,7 +2699,7 @@ function render() {
   const filtered = app.state.rows.map((row, index) => ({ row, index })).filter(item => matches(item.row, false, filters));
   filtered.sort((a, b) => compareRows(a.row, b.row));
   app.filtered = filtered;
-  const page = visiblePage(filtered, app.page);
+  const page = visiblePage(filtered, app.page, app.companyPageSize);
   app.page = page.page;
   const tbody = $('#queue-body');
   tbody.replaceChildren();
@@ -2645,10 +2735,14 @@ function render() {
   $('#visible-count').textContent = filtered.length
     ? `${page.start + 1}–${page.start + page.rows.length} of ${filtered.length} companies`
     : 'No matching companies';
-  $('#page-controls').hidden = page.pages === 1;
-  $('#page-count').textContent = `Page ${page.page} of ${page.pages}`;
-  $('#previous-page').disabled = page.page === 1;
-  $('#next-page').disabled = page.page === page.pages;
+  $('#page-controls').hidden = filtered.length <= 10 && app.companyPageSize === 10;
+  $('#page-count').textContent = `of ${page.pages}`;
+  $('#company-page-input').removeAttribute('aria-invalid');
+  $('#company-page-input').value = String(page.page);
+  $('#company-page-input').max = String(page.pages);
+  $('#company-page-size').value = String(app.companyPageSize);
+  $('#first-page').disabled = $('#previous-page').disabled = page.page === 1;
+  $('#last-page').disabled = $('#next-page').disabled = page.page === page.pages;
 }
 
 function renderWorkbookIssues() {
@@ -2784,6 +2878,7 @@ async function syncWorkbookChanges({requested = false} = {}) {
       summarize();
     } else if (hadError) renderWorkbookIssues();
     if (requested) {
+      if (!response.state && app.workspaceView === 'analytics' && !app.state.awaiting_workbooks) window.CertificateAnalytics?.load();
       if (app.state.workbooks_disconnected) toast('No Excel files connected.');
       else if (app.state.scan_complete === false || app.state.setup_warning) toast('Check the Excel message above the company list.', true);
       else toast(response.changed ? 'Workbooks refreshed.' : 'Everything is up to date.');
@@ -4217,6 +4312,7 @@ async function openDetails(row = null, skipRecovery = false, startEditing = fals
   for (const disclosure of form.querySelectorAll('details')) disclosure.open = false;
   const id = templateId(row || {});
   app.editor = { existing: Boolean(row), recordId: row?.record_id || null, template: id,
+    draftKey: workingDraftIdentity(row),
     newEntry:!row, previewExpanded:false,
     uploadRow,
     sourceRow,
@@ -4433,10 +4529,11 @@ function renderChangeSummary() {
   updateDestructionChoice(payload);
 }
 
-function readWorkingDraft() {
+function readWorkingDraft(key = activeWorkingDraftKey()) {
+  if (!key) return null;
   try {
-    const saved = JSON.parse(localStorage.getItem(workingDraftKey) || 'null');
-    if (saved?.values?.source_kind === 'workbook' && Array.isArray(app.settings.workbook_paths)) {
+    const saved = JSON.parse(localStorage.getItem(key) || 'null');
+    if (key === workingDraftKey && saved?.values?.source_kind === 'workbook' && Array.isArray(app.settings.workbook_paths)) {
       const plant = saved.editor?.sourcePlant || saved.values.plant;
       const path = app.settings.workbook_paths?.[plant === 'plant2' ? 1 : 0];
       if (!path || saved.workbookPath !== path || app.state.awaiting_workbooks) return null;
@@ -4445,20 +4542,30 @@ function readWorkingDraft() {
           && row.supplier === saved.originalSupplier && row.inward_date === saved.originalDate)) return null;
     }
     if (app.state.history_reset && saved?.historyReset !== app.state.history_reset) {
-      localStorage.removeItem(workingDraftKey);
       return null;
     }
-    return saved?.version === 1 && saved.values && saved.editor?.fields && saved.editor?.baseline && Array.isArray(saved.editor.touched) ? saved : null;
+    return [1, 2].includes(saved?.version) && saved.values && saved.editor?.fields && saved.editor?.baseline && Array.isArray(saved.editor.touched) ? saved : null;
   } catch { return null; }
 }
 
 function clearWorkingDraft() {
-  try { localStorage.removeItem(workingDraftKey); return true; }
+  const key = activeWorkingDraftKey();
+  if (!key) return false;
+  try {
+    localStorage.removeItem(key);
+    if (!app.draftRecovery && app.editor?.legacyDraftKey && app.editor.legacyDraftKey !== key) {
+      localStorage.removeItem(app.editor.legacyDraftKey);
+      delete app.editor.legacyDraftKey;
+    }
+    return true;
+  }
   catch { toast('The browser could not remove the saved working draft.', true); return false; }
 }
 
 function saveWorkingDraft() {
   if (!app.editor?.baseline) return false;
+  const key = Object.hasOwn(app.editor, 'draftKey') ? app.editor.draftKey : workingDraftKey;
+  if (!key) return false;
   captureTemplateFields();
   const form = $('#details-form');
   const values = Object.fromEntries(new FormData(form).entries());
@@ -4471,13 +4578,17 @@ function saveWorkingDraft() {
   // must survive recovery. This is not sent to Excel unless explicitly ticked.
   values.certificate_weight = form.elements.namedItem('certificate_weight')?.value || '';
   try {
-    const {inlineEdit, summaryHosts, previewFacts, ...savedEditor} = app.editor;
+    const {inlineEdit, summaryHosts, previewFacts, legacyDraftKey, ...savedEditor} = app.editor;
     const plant = savedEditor.sourcePlant || values.plant;
     const original = app.state.rows.find(row => row.plant === plant && String(row.sn) === String(savedEditor.sourceSn));
-    localStorage.setItem(workingDraftKey, JSON.stringify({ version: 1, historyReset:app.state.history_reset || '', savedAt: new Date().toISOString(), values,
+    localStorage.setItem(key, JSON.stringify({ version: 2, historyReset:app.state.history_reset || '', savedAt: new Date().toISOString(), values,
       workbookPath:app.settings.workbook_paths?.[plant === 'plant2' ? 1 : 0],
       originalSupplier:original?.supplier, originalDate:original?.inward_date,
       editor: { ...savedEditor, touched: [...app.editor.touched] } }));
+    if (app.editor.legacyDraftKey && app.editor.legacyDraftKey !== key) {
+      try { localStorage.removeItem(app.editor.legacyDraftKey); delete app.editor.legacyDraftKey; }
+      catch { /* The new copy is already saved. */ }
+    }
     app.editor.workingDraftSaved = true;
     $('#working-draft-status').textContent = app.editor.firstGeneration
       ? 'Your certificate choices are saved on this computer.'
@@ -4485,7 +4596,6 @@ function saveWorkingDraft() {
     $('#keep-working-draft').hidden = true;
     return true;
   } catch {
-    if (!showWorkingDraftRecovery) return false;
     $('#working-draft-status').textContent = 'The browser could not save your working draft. Keep this form open to avoid losing edits.';
     $('#working-draft-status').hidden = false;
     $('#keep-working-draft').hidden = false;
@@ -4495,11 +4605,23 @@ function saveWorkingDraft() {
 }
 
 function offerDraftRecovery(row = null, resumeEditor = false, startEditing = false) {
-  const draft = readWorkingDraft();
+  const destinationKey = workingDraftIdentity(row);
+  let key = destinationKey;
+  let draft = readWorkingDraft(key);
+  if (!draft && destinationKey && destinationKey !== workingDraftKey) {
+    const legacy = readWorkingDraft(workingDraftKey);
+    const matches = legacy && (!row ? !legacy.editor.existing : isManual(row)
+      ? Boolean(row.record_id && legacy.editor.recordId === row.record_id)
+      : legacy.editor.sourcePlant === row.plant && String(legacy.editor.sourceSn) === String(row.sn)
+        && legacy.originalSupplier === row.supplier && legacy.originalDate === row.inward_date
+        && legacy.workbookPath === (row.file || app.settings.workbook_paths?.[row.plant === 'plant2' ? 1 : 0]));
+    if (matches) { draft = legacy; key = workingDraftKey; }
+  }
   if (!draft) return false;
-  app.draftRecovery = { draft, row, resumeEditor, startEditing };
+  if (!row && draft.editor.existing) return false;
+  app.draftRecovery = { draft, key, destinationKey, row, resumeEditor, startEditing };
   const savedDate = new Date(draft.savedAt);
-  $('#draft-recovery-description').textContent = `A draft for ${draft.values.supplier || 'a certificate'}${Number.isNaN(savedDate.getTime()) ? '' : ` was saved ${dateTimeLabel(draft.savedAt)}`}. ${resumeEditor ? 'Restore it or discard it to continue with the certificate you selected.' : 'Restore it to continue editing, or discard it to stay on the dashboard.'}`;
+  $('#draft-recovery-description').textContent = `A draft for ${draft.values.supplier || 'a certificate'}${Number.isNaN(savedDate.getTime()) ? '' : ` was saved ${dateTimeLabel(draft.savedAt)}`}. Restore it to continue editing, or discard it to start from the saved record.`;
   if (!$('#draft-recovery-modal').open) $('#draft-recovery-modal').showModal();
   return true;
 }
@@ -4513,8 +4635,18 @@ async function restoreWorkingDraft() {
     const form = $('#details-form'); form.reset();
     renderMaterialRows(materialValuesFromFormValues(saved.values));
     app.editor = { ...saved.editor, inlineEdit:null, summaryHosts:{}, previewFacts:null, touched: new Set(saved.editor.touched) };
-    const sourceRow = app.state.rows.find(row => !isManual(row)
-      && row.plant === app.editor.sourcePlant && String(row.sn) === String(app.editor.sourceSn));
+    const selectedRow = app.draftRecovery.row;
+    const sourceRow = selectedRow ? (isManual(selectedRow) ? null : selectedRow)
+      : app.editor.sourceSn == null ? null : app.state.rows.find(row => !isManual(row)
+        && row.plant === app.editor.sourcePlant && String(row.sn) === String(app.editor.sourceSn));
+    const sourceChanged = Boolean(selectedRow && sourceRow
+      && inwardReviewSnapshot(sourceRow) !== inwardReviewSnapshot(saved.editor.sourceRow));
+    app.editor.draftKey = app.draftRecovery.destinationKey || app.draftRecovery.key || saved.editor.draftKey || workingDraftKey;
+    if (app.draftRecovery.key && app.draftRecovery.key !== app.editor.draftKey) app.editor.legacyDraftKey = app.draftRecovery.key;
+    if (selectedRow && isManual(selectedRow)
+        && JSON.stringify(selectedRow) !== JSON.stringify(saved.editor.sourceRow)) {
+      app.editor.identityIssue = 'The saved certificate record changed since this draft was saved. Your draft is preserved here. Review the current record before making a new certificate.';
+    }
     app.editor.pdfEditUsed = Boolean(saved.editor.pdfEditUsed);
     app.editor.reviewEdits = Boolean(sourceRow) || Boolean(saved.editor.reviewEdits);
     if (sourceRow) {
@@ -4522,7 +4654,9 @@ async function restoreWorkingDraft() {
       app.editor.issuedCertificate = Boolean(sourceRow.has_issued_certificate || ['generated', 'generated_manual', 'completed'].includes(stateOf(sourceRow)));
       app.editor.firstGeneration = !app.editor.issuedCertificate;
       app.editor.sourceLocation = sourceRow.location || '';
-      app.editor.identityIssue = recordIdentityIssue(sourceRow);
+      app.editor.identityIssue = sourceChanged
+        ? 'The Excel inward changed since this draft was saved. Your draft is preserved here. Review the current Excel record before making a new certificate.'
+        : recordIdentityIssue(sourceRow);
     }
     const workbookDraft = saved.values.source_kind === 'workbook';
     const missingSource = workbookDraft && app.editor.sourceSn != null && !sourceRow;
@@ -4610,6 +4744,22 @@ function finishDraftClose(discard) {
   $('#unsaved-modal').close();
   if (continuation) continuation();
   else $('#details-modal').close();
+}
+
+function saveDraftAndClose() {
+  if (app.detailsBusy || app.generationBusy || !$('#unsaved-modal').open) return;
+  if (!saveWorkingDraft()) {
+    $('#unsaved-modal').close();
+    app.afterDraftClose = null;
+    toast('The draft could not be saved on this computer. Keep editing to preserve your changes.', true);
+    return;
+  }
+  const continuation = app.afterDraftClose;
+  app.afterDraftClose = null;
+  $('#unsaved-modal').close();
+  if (continuation) continuation();
+  else $('#details-modal').close();
+  toast('Working draft saved on this computer. Excel and PDFs are unchanged.');
 }
 
 function certificateUrl(certificate) {
@@ -6097,6 +6247,7 @@ function wire() {
     $('#status-filter').value = detail.status || 'all';
     $('#template-filter').value = detail.type || 'all';
     restartRecordList();
+    $('#queue-title').scrollIntoView({block:'nearest'});
   });
   $('#analytics-workspace').addEventListener('analytics:files', () => {
     Object.keys(savedFilterDefaults).forEach(clearSavedFilter);
@@ -6197,6 +6348,11 @@ function wire() {
   $('#keep-working-draft').addEventListener('click', () => { if (saveWorkingDraft()) toast('Working draft saved on this computer. Excel is unchanged.'); });
   $('#keep-editing').addEventListener('click', () => finishDraftClose(false));
   $('#discard-edits').addEventListener('click', () => finishDraftClose(true));
+  $('#save-working-and-close').addEventListener('click', saveDraftAndClose);
+  $('#unsaved-modal').addEventListener('cancel', event => { event.preventDefault(); finishDraftClose(false); });
+  $('#draft-recovery-modal').addEventListener('close', () => {
+    if (!$('#draft-recovery-modal').open) app.draftRecovery = null;
+  });
   $('#unsaved-modal').addEventListener('close', () => { if (!$('#unsaved-modal').open) app.afterDraftClose = null; });
   $('#restore-working-draft').addEventListener('click', restoreWorkingDraft);
   $('#discard-working-draft').addEventListener('click', () => {
@@ -6210,6 +6366,8 @@ function wire() {
     else try { await api('/api/open-folder', {}); } catch (error) { toast(error.message, true); }
   });
   $('#saved-file-open').addEventListener('click', () => openCertificateLocally($('#saved-file-open').dataset.relativePath));
+  wireListPages('files');
+  wireListPages('companies');
   $('#create-backup').addEventListener('click', () => backupAction('create'));
   $('#pick-backup-destination').addEventListener('click', () => backupAction('pick-destination'));
   $('#working-draft-status').hidden = !showWorkingDraftRecovery;
@@ -6222,9 +6380,6 @@ function wire() {
     if (editorDirty()) saveWorkingDraft();
     event.preventDefault(); event.returnValue = '';
   });
-  for (const [id, change] of [['saved-files-previous', -1], ['saved-files-next', 1]]) {
-    $(`#${id}`).addEventListener('click', () => { app.savedFilesPage += change; renderFolderInventory(); });
-  }
   $('#show-past-numbers').addEventListener('click', () => {
     $('#past-number-search').value = '';
     renderPastNumbers();
@@ -6286,14 +6441,6 @@ function wire() {
   }));
   for (const id of [...Object.keys(recordFilterDefaults), 'attention-only', 'company-sort']) {
     $(`#${id}`).addEventListener(['search', 'serial-filter'].includes(id) ? 'input' : 'change', restartRecordList);
-  }
-  for (const [id, change] of [['previous-page', -1], ['next-page', 1]]) {
-    $(`#${id}`).addEventListener('click', () => {
-      app.page += change;
-      app.expanded = null;
-      render();
-      $('#queue-title').scrollIntoView({block: 'start', behavior: 'smooth'});
-    });
   }
   $('#queue-body').addEventListener('click', event => {
     const button = event.target.closest('button[data-action]');
@@ -6543,7 +6690,6 @@ async function init() {
     const response = await api('/api/state');
     app.settings = response.settings || {};
     setState(response.state);
-    if (showWorkingDraftRecovery) offerDraftRecovery();
   } catch (error) {
     toast(error.message, true);
     $('#queue-body').replaceChildren();
