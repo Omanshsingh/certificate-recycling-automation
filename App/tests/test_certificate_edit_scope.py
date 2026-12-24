@@ -124,10 +124,16 @@ class CertificateEditScopeTests(unittest.TestCase):
     @staticmethod
     def merge_fields(sheet):
         # Shared client details retain their merges. COD/date now deliberately
-        # use separate cells so the requested light asset-row lines are visible.
+        # use independent cells for recycling and HDD tracking.
         return {(sheet.cell(1,area.min_col).value,sheet.cell(1,area.max_col).value,
                  area.min_row,area.max_row) for area in sheet.merged_cells.ranges
                 if sheet.cell(1,area.min_col).value not in {'COD No','COD Date'}}
+
+    def assert_normalized_merges(self, sheet, original):
+        # Layout normalization adds exactly four shared follow-up columns.
+        from register_column_order import DETAILS
+        expected = original | {(name, name, 2, 3) for name in DETAILS}
+        self.assertEqual(self.merge_fields(sheet), expected)
 
     def merge_shared_details(self, *extra):
         book = load_workbook(self.paths[0])
@@ -157,7 +163,7 @@ class CertificateEditScopeTests(unittest.TestCase):
         self.assertEqual(batch['items'][1:], continuation)
         book = load_workbook(self.paths[0])
         try:
-            self.assertEqual(self.merge_fields(book.active), merges)
+            self.assert_normalized_merges(book.active, merges)
             self.assertIsNone(book.active['A3'].value)
             self.assertIsNone(book.active['C3'].value)
         finally:
@@ -173,7 +179,7 @@ class CertificateEditScopeTests(unittest.TestCase):
         self.assertEqual(batch['items'], source['items'])
         book = load_workbook(self.paths[0])
         try:
-            self.assertEqual(self.merge_fields(book.active), merges)
+            self.assert_normalized_merges(book.active, merges)
         finally:
             book.close()
         pdf = next(self.folder.rglob('*.pdf'))
@@ -278,7 +284,7 @@ class CertificateEditScopeTests(unittest.TestCase):
                     self.assertEqual(self.paths[1].read_bytes(), other)
                     book = load_workbook(self.paths[0])
                     try:
-                        self.assertEqual(self.merge_fields(book.active), merges)
+                        self.assert_normalized_merges(book.active, merges)
                         self.assertIsNone(book.active['A3'].value)
                     finally:
                         book.close()
@@ -309,7 +315,7 @@ class CertificateEditScopeTests(unittest.TestCase):
                 self.assertEqual(self.batch()['reference'], f'AFTER-FIRST-{attempt}')
             book = load_workbook(self.paths[0])
             try:
-                self.assertEqual(self.merge_fields(book.active), merges)
+                self.assert_normalized_merges(book.active, merges)
             finally:
                 book.close()
 

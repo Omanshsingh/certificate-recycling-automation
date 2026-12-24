@@ -95,8 +95,10 @@ function issuedExcelDetailsChanged(current, issued) {
     const raw = String(value ?? '').trim().replace(/\s+/g, ' ');
     if (!raw) return '';
     if (key === 'inward_date') return normalizeDate(raw) || raw;
-    const numeric = raw.replace(/,/g, '');
-    if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(numeric)) return String(Number(numeric));
+    if (['quantity', 'per_piece_weight', 'weight'].includes(key)) {
+      const numeric = materialNumber(raw);
+      if (Number.isFinite(numeric)) return String(numeric);
+    }
     return raw;
   };
   const fields = ['supplier', 'location', 'inward_date', 'form6', 'reference',
@@ -335,15 +337,11 @@ function materialWeightEditor(item, index, onChange) {
   grid.append(hint); Object.defineProperty(inputs, 'hint', {value:hint});
   const updateCalculatedWeight = (recalculate = true, changedKey = null) => {
     const parse = value => {
-      const raw = String(value ?? '').trim();
-      if (!raw) return null;
-      const grouping = '(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})+,[0-9]{3})';
-      if (!new RegExp(`^[+]?(?:${grouping}(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`).test(raw)) return null;
-      const number = Number(raw.replaceAll(',', ''));
+      const number = materialNumber(value);
       return Number.isFinite(number) && number >= 0 ? number : null;
     };
     const quantity = parse(inputs.quantity.value), perPiece = parse(inputs.per_piece_weight.value);
-    if (quantity !== null && perPiece !== null) {
+    if (quantity !== null && perPiece !== null && Number.isFinite(quantity * perPiece)) {
       if (recalculate || !String(inputs.weight.value ?? '').trim()) {
         inputs.weight.value = String(Number((quantity * perPiece).toFixed(6)));
         inputs.weight.dataset.autoCalculated = 'true';
@@ -465,22 +463,23 @@ function materialValues({preserveFormulas = false} = {}) {
       preserveFormulas && input.dataset.autoCalculated === 'true' ? '' : input.value || ''])));
 }
 
+function materialNumber(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return null;
+  const grouping = '(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})+,[0-9]{3})';
+  if (!new RegExp(`^[+-]?(?:${grouping}(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`).test(raw)) return NaN;
+  const parsed = Number(raw.replaceAll(',', ''));
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
 function materialWeightTotal(items = materialValues()) {
   const active = items.filter(item => Object.values(item || {}).some(value => String(value ?? '').trim()));
   if (!active.length) return { state: 'empty', total: null };
-  const numeric = value => {
-    const raw = String(value ?? '').trim();
-    if (!raw) return null;
-    const grouping = '(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})+,[0-9]{3})';
-    if (!new RegExp(`^[+-]?(?:${grouping}(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`).test(raw)) return NaN;
-    const parsed = Number(raw.replaceAll(',', ''));
-    return Number.isFinite(parsed) ? parsed : NaN;
-  };
   let total = 0;
   for (const item of active) {
-    const weight = numeric(item.weight);
-    const quantity = numeric(item.quantity);
-    const perPiece = numeric(item.per_piece_weight);
+    const weight = materialNumber(item.weight);
+    const quantity = materialNumber(item.quantity);
+    const perPiece = materialNumber(item.per_piece_weight);
     if (Number.isNaN(weight) || (weight != null && weight < 0)) return { state: 'invalid', total: null };
     if ((quantity != null && !Number.isNaN(quantity) && quantity < 0)
         || (perPiece != null && !Number.isNaN(perPiece) && perPiece < 0)) {
@@ -488,10 +487,10 @@ function materialWeightTotal(items = materialValues()) {
     }
     // A provided line weight is authoritative. In particular, a text quantity
     // such as "1 Lot" cannot be multiplied and must not invalidate that weight.
-    if (weight != null) { total += weight; continue; }
     if (Number.isNaN(perPiece)) {
       return { state: 'invalid', total: null };
     }
+    if (weight != null) { total += weight; continue; }
     if (Number.isNaN(quantity)) return { state: 'incomplete', total: null };
     const lineWeight = quantity != null && perPiece != null ? quantity * perPiece : null;
     if (lineWeight == null) return { state: 'incomplete', total: null };
@@ -617,11 +616,23 @@ function dateLabel(value) {
   const normalized = normalizeDate(value);
   if (!normalized) return value;
   const parts = normalized.split('-');
-  return `${parts[2]}/${parts[1]}/${parts[0].slice(-2)}`;
+  const short = `${parts[2]}/${parts[1]}/${parts[0].slice(-2)}`;
+  // Older dates must survive a round trip through the editable display.
+  return normalizeDate(short) === normalized ? short : `${parts[2]}/${parts[1]}/${parts[0]}`;
 }
 function isDateInput(input) { return input?.type === 'date' || input?.dataset?.dateInput === 'true'; }
 function dateDigits(value) { return String(value ?? '').replace(/\D/g, '').slice(0, 8); }
 function formatTypedDate(value) {
+  // Preserve day/month boundaries when pasting a complete date from Excel.
+  // Keep four-digit years intact while the operator is still typing.
+  const text = String(value ?? '').trim();
+  const normalized = normalizeDate(text);
+  if (normalized) {
+    const [year, month, day] = normalized.split('-');
+    return /^\d{4}-/.test(text) || /[./-]\d{4}$/.test(text)
+      ? `${day}/${month}/${year}` : `${day}/${month}/${year.slice(-2)}`;
+  }
+  if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(text)) return text;
   const digits = dateDigits(value);
   if (digits.length <= 2) return digits;
   if (digits.length <= 4) return `${digits.slice(0, 2)}/${digits.slice(2)}`;
@@ -1023,7 +1034,7 @@ async function api(path, payload, {background = false, checkedAgain = false} = {
     response = await fetch(path, options);
     data = await response.json().catch(error => {
       if (error.name === 'AbortError') throw error;
-      return {};
+      return null;
     });
   }
   catch (error) {
@@ -1044,6 +1055,13 @@ async function api(path, payload, {background = false, checkedAgain = false} = {
     throw new Error('The local dashboard server is not responding. Reopen Prepare Certificates.bat.');
   }
   finally { if (requestTimer) clearTimeout(requestTimer); }
+  if (!data || typeof data !== 'object' || Array.isArray(data)
+      || (data.state != null && (typeof data.state !== 'object' || Array.isArray(data.state)))
+      || (data.state?.rows != null && !Array.isArray(data.state.rows))) {
+    throw new Error(payload === undefined
+      ? 'The dashboard returned an unreadable response. Refresh to try again.'
+      : 'The dashboard returned an unreadable response. Check Saved certificates and Excel before repeating the action.');
+  }
   if (!response.ok) {
     const error = new Error((data.error || `Request failed (${response.status}).`) + (response.status === 409 ? ' Refresh Excel and reopen the details to review the latest data. Your working draft is kept.' : ''));
     error.clientRequestEnded = path === '/api/clients/add' && data.client_request_ended === true;
@@ -4315,11 +4333,8 @@ function comparisonFields(payload) {
   const fields = { plant: payload.plant, source_kind: payload.source_kind, ...(payload.details || {}) };
   if (payload.starting_cod != null) fields.starting_cod = payload.starting_cod;
   const numeric = value => {
-    const raw = String(value ?? '').trim();
-    const grouping = '(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})+,[0-9]{3})';
-    const valid = new RegExp(`^[+-]?(?:${grouping}(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`).test(raw);
-    const number = valid ? Number(raw.replaceAll(',', '')) : NaN;
-    return Number.isFinite(number) ? String(number) : raw;
+    const number = materialNumber(value);
+    return Number.isFinite(number) ? String(number) : String(value ?? '').trim();
   };
   for (const key of ['quantity', 'per_piece_weight', 'weight', 'certificate_weight']) {
     if (Object.hasOwn(fields, key)) fields[key] = numeric(fields[key]);
@@ -5065,11 +5080,14 @@ async function saveDraft() {
   setBusy(true, 'Saving your draft…', 'Saving the details in your local register.');
   try {
     const response = await api('/api/manual/save', payload);
-    app.editor.recordId = response.record_id || app.editor.recordId;
+    if (typeof response.record_id !== 'string' || !response.record_id.trim()) {
+      throw new Error('The draft save could not be confirmed. Check Companies before saving again.');
+    }
+    app.editor.recordId = response.record_id;
     if (response.state) setState(response.state);
     clearWorkingDraft(); app.editor.baseline = detailsBody(form);
     $('#details-modal').close();
-    toast('Draft saved in your local register.');
+      toast(response.state?.setup_warning || 'Draft saved in your local register.', Boolean(response.state?.setup_warning));
   } catch (error) { toast(error.message, true); }
   finally { setDetailsBusy(false); setBusy(false); }
 }
@@ -5223,7 +5241,6 @@ async function confirmWarnings() {
   if (!next) return;
   $('#warning-modal').close();
   app.pendingConfirmation = null;
-  if (!next) return;
   if (next.fromDetails && next.revision !== app.previewRevision) {
     toast('Details have changed. Create the PDF again to review the current details.');
     return;

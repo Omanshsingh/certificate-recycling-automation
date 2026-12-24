@@ -12,9 +12,13 @@ import re
 import shutil
 import subprocess
 import sys
-import tkinter as tk
-from tkinter import messagebox
 import uuid
+
+try:
+    import tkinter as tk
+except ImportError:
+    # Headless checks and command-line operations can run without desktop UI.
+    tk = None
 
 from app_paths import resource
 from certificate_core import ALIASES, certificate_reminder_due, parse_date, read_batches, recycling_issuance_issues, status_value
@@ -711,6 +715,8 @@ def show_centered_reminder(title, message, parent=None, *, on_snooze=None,
                            on_dismiss=None, on_open_workbook=None,
                            on_open_automation=None, workbook_rows=None, workbook_plants=None,
                            error_root=None):
+    if tk is None:
+        raise RuntimeError('Desktop reminders require Python with Tcl/Tk installed.')
     own_root = parent is None
     window = tk.Tk() if own_root else tk.Toplevel(parent)
     window.title(title)

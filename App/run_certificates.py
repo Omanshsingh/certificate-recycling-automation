@@ -216,6 +216,12 @@ def _reserved_sequences(batches, settings, output_folder, *, inventory=None, leg
 
     def reserve(value):
         sequence = _series_sequence(value, settings)
+        # Older custom CODs sometimes end in a hyphenated sequence. Reserve
+        # that suffix conservatively when the configured series has no prefix.
+        # This is only called for COD values and certificate filenames.
+        if not sequence and not settings.get('certificate_number_prefix'):
+            legacy = re.search(r'-([0-9]{1,12})$', str(value or '').strip())
+            sequence = int(legacy[1]) if legacy else 0
         if sequence:
             reserved.add(sequence)
 
@@ -767,6 +773,12 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                             state = checked_recycling_status(batch, as_of)
                         else:
                             state = 'ready' if inward_details_complete(batch, as_of) else 'alert'
+                    # Explicitly selected forms can be issued after the user
+                    # accepts their warnings. Review must propose the same COD
+                    # as the confirmed operation, even with an incomplete date.
+                    if (details is not None and selected == (batch['source_id'], str(batch['case_id']))
+                            and allow_warnings and state in {'alert', 'blank'}):
+                        state = 'ready'
                     batch["_effective_certificate_status"] = state
                     age = (as_of - batch["inward_date"]).days if batch.get("inward_date") else None
                     due = certificate_reminder_due(batch, as_of, days=25)

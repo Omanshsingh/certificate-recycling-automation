@@ -89,6 +89,28 @@ class CreateNewIntentTests(unittest.TestCase):
         self.assertEqual(len(responses), 1)
         return responses[0]
 
+    def test_save_manual_draft_returns_dashboard_rows_and_reuses_record(self):
+        body = self.body(case_id="DRAFT", plant=None)
+        before = [path.read_bytes() for path in self.paths]
+        status, saved = self.post_generation('/api/manual/save', body)
+        self.assertEqual(status, 200, saved)
+        self.assertIsInstance(saved['state'], dict)
+        self.assertIn(saved['record_id'], [row.get('record_id') for row in saved['state']['rows']])
+        body.update(record_id=saved['record_id'], expected_revision=workspace_revision(self.root))
+        body['details']['supplier'] = 'Revised draft'
+        status, updated = self.post_generation('/api/manual/save', body)
+        self.assertEqual(status, 200, updated)
+        rows = [row for row in updated['state']['rows'] if row.get('record_id') == saved['record_id']]
+        self.assertEqual([row['supplier'] for row in rows], ['Revised draft'])
+        self.assertEqual(before, [path.read_bytes() for path in self.paths])
+
+    def test_failed_refresh_cannot_promote_previous_report_after_save(self):
+        save_json(self.results, {'rows': [], 'scan_complete': True})
+        state = web_app.post_commit_state(lambda: (_ for _ in ()).throw(OSError('busy')))
+        self.assertFalse(state['scan_complete'])
+        self.assertTrue(state['refresh_pending'])
+        self.assertIn('Do not repeat', state['setup_warning'])
+
     def edit_cell(self, path, coordinate, value):
         book = load_workbook(path)
         try:

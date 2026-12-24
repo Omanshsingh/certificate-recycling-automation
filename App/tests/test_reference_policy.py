@@ -63,9 +63,9 @@ class ReferencePolicyTests(unittest.TestCase):
                          allow_warnings=True, report_sink=report, progress=None)
             self.assertEqual(result[0], 0)
             row = next(row for row in report['rows'] if row.get('sn') == 'CLIENT1')
-            self.assertIn('reference number', row['detail'])
+            self.assertIn('reference number', row['detail'].casefold())
         self.assertFalse(list((self.root / 'Certificates').rglob('*.pdf')))
-        self.assertEqual(read_batches(self.paths[0])[0]['issued'], 'Ready')
+        self.assertEqual(read_batches(self.paths[0])[0]['issued'], 'Alert')
 
     def test_entering_missing_reference_at_creation_saves_it_without_changing_other_inward_facts(self):
         self.set_reference(1, '')

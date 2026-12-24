@@ -4674,3 +4674,52 @@ test('Reference is preserved exactly and SN is the visible record label', () => 
   assert.match(html,/<span>SN /);
   assert.match(html,/never generated automatically/);
 });
+
+test('Unreadable responses never become successful empty results', async () => {
+  const h = harness({fetch:async () => ({ok:true, json:async () => {throw new SyntaxError('invalid JSON');}})});
+  await assert.rejects(h.ui.api('/api/state'), /unreadable response.*Refresh/);
+  await assert.rejects(h.ui.api('/api/create', {confirmed:true}), /Check Saved certificates and Excel/);
+  assert.deepEqual(h.requests.map(request => request.endpoint), ['/api/state','/api/create']);
+});
+
+test('Malformed dashboard objects and draft responses cannot replace the current rows', async () => {
+  for (const response of [true, [], 'saved', {state:'function'}, {state:{rows:'bad'}}]) {
+    const h = harness({fetch:async () => ({ok:true, json:async () => response})});
+    await assert.rejects(h.ui.api('/api/manual/save', {}), /unreadable response/);
+  }
+});
+
+test('Issued comparisons preserve leading zeroes and punctuation in identifiers and asset names', () => {
+  const h = harness();
+  const changed = vm.runInContext('issuedExcelDetailsChanged', h.context);
+  for (const key of ['form6','reference','docket_vehicle_no']) {
+    assert.equal(changed({[key]:'0012'}, {[key]:'12'}), true);
+  }
+  assert.equal(changed({items:[{item:'0012'}]}, {items:[{item:'12'}]}), true);
+  assert.equal(changed({items:[{weight:'1,200.0'}]}, {items:[{weight:1200}]}), false);
+  assert.equal(changed({items:[{weight:'1,2'}]}, {items:[{weight:12}]}), true);
+  assert.equal(h.ui.materialWeightTotal([{item:'Asset',per_piece_weight:'invalid',weight:'1'}]).state,'invalid');
+  assert.equal(h.ui.materialWeightTotal([{item:'Asset',quantity:'1 Lot',weight:'1'}]).state,'complete');
+});
+
+test('An unconfirmed draft save keeps the editor and the entered company', async () => {
+  const h = harness({fetch:async () => ({ok:true,json:async () => ({})})});
+  const form = editing(h); form.values.source_kind = 'manual'; form.values.supplier = 'Draft company';
+  vm.runInContext('setBusy = () => {}; setDetailsBusy = () => {};',h.context);
+  await h.ui.saveDraft();
+  assert.equal(h.controls.get('#details-modal').open,true);
+  assert.equal(form.values.supplier,'Draft company');
+  assert.match(h.controls.get('#toast-message').textContent,/could not be confirmed/);
+});
+
+test('Pasting short Excel dates and ISO dates preserves day, month and century', () => {
+  const h = harness();
+  const format = vm.runInContext('formatTypedDate', h.context);
+  for (const [pasted, expected] of [['1/2/2026','2026-02-01'],['2.3.26','2026-03-02'],
+      ['2026-11-02','2026-11-02'],['2024-02-29','2024-02-29'],['010226','2026-02-01'],
+      ['31/12/1968','1968-12-31'],['01/01/2069','2069-01-01']]) {
+    assert.equal(h.ui.normalizeDate(format(pasted)),expected);
+    assert.equal(h.ui.normalizeDate(h.ui.dateLabel(expected)),expected);
+  }
+  assert.equal(h.ui.normalizeDate(format('2011-02-29')), '');
+});

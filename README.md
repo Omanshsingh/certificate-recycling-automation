@@ -19,10 +19,9 @@ On Windows, when a dashboard save needs a connected register that is open in Exc
 
 When files change during review, the dashboard reloads the list and checks the selected inward. If it still matches, the app keeps the draft and repeats the preview or certificate review. Confirm the current COD before issuance. If the inward itself changed, compare the latest Excel details before saving.
 
-Issued certificate details stay protected in Excel, including their material and
-linked HDD rows. The four follow-up fields remain editable. Excel allows cell
-formatting such as bold, underline and fill on app-protected sheets. Automatic
-status and alert colors take precedence wherever their rules apply. Use **Review & edit**
+The app leaves the register editable after issuance and removes its own old
+sheet locks on refresh. It respects sheet protection set by the workbook owner.
+You can edit the four follow-up fields in Excel. Use **Review & edit**
 for certificate corrections and **Mark Completed** after sending. To update an
 inward marked **N/A**, use **Review & edit → Save to Excel**. The inward keeps its
 **N/A** status. In **Companies**, **Mark N/A** skips an unissued Excel inward.
@@ -155,7 +154,7 @@ python .\App\prepare_legacy_cod.py --restore-excel-history ".\Plant Workbooks\Pe
 
 The app writes a newly assigned COD number and date back to Excel. A COD or date already entered by the user is respected. Reference No. may be blank on a draft but is required before issuing a Recycling, Sita or Siemens certificate. Form 6 No. is the required manifest identifier for Standard Recycling certificates. If a row is deliberately changed back to **Ready**, the current row values control the next PDF generation. If COD is blank, the next number is chosen from both plant workbooks and the existing certificate PDFs so the sequence is shared.
 
-An inward can be reviewed and edited before or after its first certificate. The plant and SN stay fixed. The editor asks before saving changed details to Excel, and the save endpoint checks that consent and the reviewed file version. Saving inward details alone creates no PDF and reserves no COD. PDF creation records the number, date and Generated status; the chosen template and printed details are retained in the app's issuance history.
+An inward can be reviewed and edited before or after its first certificate. The editor keeps the selected plant and inward together. When you change a received date, the app may renumber the entries in that plant to keep them in date order. The editor asks before saving changed details to Excel, and the save endpoint checks that consent and the reviewed file version. Saving inward details alone creates no PDF and reserves no COD. PDF creation records the number, date and Generated status; the chosen template and printed details are retained in the app's issuance history.
 
 After generation, **Review & edit** opens the certificate details and preview directly. Choose **Save corrected certificate** when finished. The prompt **Also update these details in Excel?** shows the changes. **Yes, update Excel** saves them in the selected inward too; **No, keep Excel details** uses them only on the corrected PDF. Both record final COD, date and Generated status. Reopening uses the last successful certificate snapshot, including earlier PDF-only corrections. An issued inward can be updated together with its corrected PDF. Previewing, warnings and cancelling do not save Excel changes. Failed workbook updates roll back PDF publication. Bulk creation skips empty statuses and N/A.
 
@@ -277,7 +276,7 @@ Working edits autosave in this browser on this computer. Cancel asks only whethe
 
 Success feedback appears after saving. Errors stay visible until dismissed. After a lost connection, **Check connection** rereads saved state without repeating creation or saving again; the open form is preserved. Check Saved certificates before retrying an uncertain creation. Settings recovery rereads committed preferences while keeping pending inputs.
 
-Changes from another browser tab, Excel, a newly added PDF or a changed template invalidate the open editor's reviewed snapshot. The app keeps the entered form and asks for a refresh rather than saving stale details. Warning acceptance is tied to the exact reviewed details and warnings; staff must enter a short reason before continuing. Neither **Create anyway** nor a custom COD allows overwriting an unrelated PDF.
+Changes from another browser tab, Excel, a newly added PDF or a changed template invalidate the open editor's reviewed snapshot. The app keeps the entered form and asks for a refresh rather than saving stale details. Choosing **Continue anyway** records acceptance of the reviewed details and warnings automatically. Neither **Create anyway** nor a custom COD allows overwriting an unrelated PDF.
 
 New PDFs are structurally checked before publication. A file with the right name but damaged, encrypted or unreadable PDF content does not count as an available certificate. For certificates issued by this version, the current file must also match its saved issuance receipt and content hash; an older same-number copy cannot hide a missing latest version. Inwards with empty statuses and N/A remain excluded from missing-PDF recovery and bulk creation. Complete empty statuses first become Ready on the next workbook check.
 

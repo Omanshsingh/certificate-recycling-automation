@@ -269,6 +269,11 @@ def _patch_register_merges(xml, removed, added):
     prefix = re.search(r'<(?P<p>(?:[\w.-]+:)?)worksheet\b', xml).group('p')
     additions = ''.join(f'<{prefix}mergeCell ref="{area}"/>' for area in added)
     if section:
+        if section.group().endswith('/>'):
+            # Some exporters emit an empty <mergeCells count="0"/> element.
+            # It has no closing tag to insert the new ranges before.
+            block = f'<{prefix}mergeCells count="{len(added)}">{additions}</{prefix}mergeCells>' if added else ''
+            return xml[:section.start()] + block + xml[section.end():]
         block = _element(xml, 'mergeCell').sub(
             lambda match: '' if _attributes(match.group())['ref'] in removed else match.group(), section.group())
         position = block.rfind('</')
@@ -392,7 +397,8 @@ def _register_border_styles(book, sheet, blocks, xml, styles_xml, unassigned_row
                    and any(first <= area.min_row <= area.max_row <= last for first, last in blocks)}
     for area in line_merges:
         sheet.unmerge_cells(area)
-    removed, added = _client_block_merges(sheet, blocks, inward_client_columns(sheet, header, cols), occupied, unassigned_rows)
+    client_columns = inward_client_columns(sheet, header, cols)
+    removed, added = _client_block_merges(sheet, blocks, client_columns, occupied, unassigned_rows)
     xml = _patch_register_merges(xml, line_merges | removed, added)
     # openpyxl discards non-border formatting on merged placeholders when
     # reading. Start from their original styles. Only the standard consolidated
@@ -2418,6 +2424,13 @@ class WorkbookSession:
             self.context.__exit__(None, None, None)
             self.context = None
             try:
+                # Another process may have saved after our handle was released.
+                # Preserve its changes and the backup if the source no longer
+                # matches the workbook used to prepare this update.
+                if self.path.read_bytes() != self.data:
+                    raise ValueError(
+                        f'{self.path.name} changed while saving. Refresh Excel and review the entry before retrying.'
+                    )
                 os.replace(temporary, self.path)
             except Exception:
                 restore = exclusive_file(self.path)

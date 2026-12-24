@@ -409,7 +409,7 @@ class CertificateWorkflowTests(AutomationTestBase):
         self.assertEqual(values[("plant2", "P2-1")]["certificate_no"], "0079")
         self.assertEqual(values[("plant1", "P1-2")]["certificate_date"], "2026-09-26")
         self.assertEqual(values[("plant2", "P2-1")]["certificate_status"], "generated")
-        self.assertEqual(values[("plant2", "P2-3")]["certificate_status"], "ready")
+        self.assertEqual(values[("plant2", "P2-3")]["certificate_status"], "alert")
         first_pdf = self.workbook_pdf(saved_plant1['P1-1'], 1)
         self.assertTrue(first_pdf.is_file())
         pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(first_pdf).pages)
@@ -569,9 +569,9 @@ class CertificateWorkflowTests(AutomationTestBase):
         self.assertEqual(self.execute(allow_warnings=True)[0], 0)
         row = next(item for item in self.results()["rows"] if item["sn"] == "MISSING-REF")
         self.assertIn("reference", row["detail"].casefold())
-        self.assertEqual(read_batches(self.plant1)[0]["issued"], "Ready")
+        self.assertEqual(read_batches(self.plant1)[0]["issued"], "Alert")
 
-    def test_missing_form6_blocks_generation_while_inward_stays_ready_for_entry(self):
+    def test_missing_form6_blocks_generation_and_marks_alert(self):
         make_workbook(self.plant1, [{"sn": "WARN-1", "form6": "", "age": 27}])
         make_workbook(self.plant2, [{"sn": "N-A", "status": "N/A"}])
         self.assertEqual(self.execute(), (0, 1, self.base / "Data" / "Reports"))
@@ -580,7 +580,7 @@ class CertificateWorkflowTests(AutomationTestBase):
         self.assertTrue(row["warnings"])
         self.assertEqual(row['outcome'], 'needs_review')
         self.assertIn("Form 6 number", row["detail"])
-        self.assertEqual(read_batches(self.plant1)[0]["issued"], "Ready")
+        self.assertEqual(read_batches(self.plant1)[0]["issued"], "Alert")
 
     def test_certificate_weight_column_replaces_inward_total(self):
         make_workbook(self.plant1, [{"sn": "NET-1", "weight": 10.0, "age": 2}])
@@ -723,7 +723,7 @@ class ReminderAndExcelTests(AutomationTestBase):
             sheet = book["Inward Register"]
             status_column = column_for(sheet, "Certificate Issued")
             self.assertEqual([sheet.cell(row, status_column).value for row in range(2, 9)],
-                             ["Generated", "Completed", "Ready", "Ready", "Generated Externally", "Ready", "N/A"])
+                             ["Generated", "Completed", "Ready", "Ready", "Generated Externally", "Alert", "N/A"])
             status_letter = get_column_letter(status_column)
             validation = next(item for item in sheet.data_validations.dataValidation if f"{status_letter}2:{status_letter}10000" in str(item.sqref))
             self.assertNotIn("Generated Externally", validation.formula1)

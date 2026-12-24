@@ -425,8 +425,23 @@ class ExcelEditResilienceTests(unittest.TestCase):
         self.assertTrue(result['scan_complete'])
         self.assertEqual(web_app.target_row(result, ('plant1','1001'))['certificate_status'], 'completed')
 
+    def test_corrected_inward_clears_old_alert_without_marking_other_plant_checked(self):
+        old = dict(plant='plant1', sn='1', source_kind='workbook', outcome='needs_review',
+                   system_alert=True, issue_code='previous_error', added_at='original')
+        other = dict(old, plant='plant2')
+        state = dict(rows=[old, other], scan_complete=False, review=2)
+        fresh = dict(plant='plant1', sn='1', source_kind='workbook', outcome='ready')
+        web_app.merge_added_workbook_row(None, fresh, state)
+        self.assertFalse(state['scan_complete'])
+        self.assertEqual(state['review'], 1)
+        self.assertEqual(state['rows'][0], dict(fresh, added_at='original'))
+        self.assertTrue(state['rows'][1]['system_alert'])
+
     def test_completion_updates_the_checked_dashboard_without_a_second_workbook_scan(self):
         runner.run(self.paths, self.root, as_of=AS_OF, progress=None)
+        report = web_app.latest_result()
+        web_app.target_row(report, ('plant1','1001')).update(system_alert=True, warnings=['Reviewed'])
+        web_app.save_json(web_app.RESULTS_PATH, report)
         state = web_app.workspace_state(recheck_obsolete=False)
         state['rows'].append({'source_kind':'manual', 'record_id':'keep-manual-row', 'plant':'plant2',
                               'sn':'Custom 123', 'certificate_status':'ready'})
@@ -436,6 +451,8 @@ class ExcelEditResilienceTests(unittest.TestCase):
             result = web_app.complete_workbook_record({'plant':'plant1', 'sn':'1001', 'expected_revision':expected})
         self.assertEqual(web_app.target_row(result, ('plant1','1001'))['certificate_status'], 'completed')
         self.assertTrue(web_app.target_row(result, ('plant1','1001'))['pdf_filename'])
+        self.assertFalse(web_app.target_row(result, ('plant1','1001')).get('system_alert'))
+        self.assertEqual(web_app.target_row(result, ('plant1','1001'))['warnings'], ['Reviewed'])
         self.assertTrue(any(row.get('record_id') == 'keep-manual-row' for row in result['rows']))
 
     def test_workbook_completion_merge_keeps_one_current_row_per_hdd_request(self):

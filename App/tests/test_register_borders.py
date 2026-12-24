@@ -75,14 +75,14 @@ class RegisterBorderTests(unittest.TestCase):
             self.assertEqual(edge(f'{col}4', 'bottom'), 'medium')
         self.assertIsNone(edge('A3', 'bottom'))
         self.assertEqual(edge('E3', 'bottom'), 'thin')
-        for col in 'EFGHPQ':
+        for col in 'EFGH':
             for row in (2, 3):
                 self.assertEqual(edge(f'{col}{row}', 'bottom'), 'thin')
                 self.assertEqual(edge(f'{col}{row+1}', 'top'), 'thin')
         merges = {area.attrib['ref'] for area in sheet.iter(NS + 'mergeCell')}
         self.assertEqual(merges, {f'{col}2:{col}4' for col in 'ABCDIJKLMNOR'})
-        for col in 'IJKLMNOR':
-            self.assertIsNone(edge(f'{col}3', 'bottom'))
+        for col in 'IJKLMNOPQR':
+            self.assertIsNone(edge(f'{col}3', 'bottom'), col)
 
     def test_only_border_styles_change_and_formula_caches_survive(self):
         data = self.fixture()
@@ -123,6 +123,15 @@ class RegisterBorderTests(unittest.TestCase):
         self.assertEqual([batch_content(b) for b in before], [batch_content(b) for b in after])
         self.assertEqual(after[0]['total_weight'], 8)
         self.assertEqual(repair_register_borders(updated), updated)
+
+    def test_empty_merge_container_accepts_new_client_ranges(self):
+        from workbook_store import _patch_register_merges
+        for prefix in ('', 'x:'):
+            xml = (f'<{prefix}worksheet xmlns:x="urn:example"><{prefix}sheetData/>'
+                   f'<{prefix}mergeCells count="0"/></{prefix}worksheet>')
+            root = ET.fromstring(_patch_register_merges(xml, set(), ['A2:A3', 'C2:C3']))
+            self.assertEqual(root[1].attrib['count'], '2')
+            self.assertEqual([cell.attrib['ref'] for cell in root[1]], ['A2:A3', 'C2:C3'])
 
     def test_missing_blank_rows_get_complete_merged_edges(self):
         data = self.fixture()

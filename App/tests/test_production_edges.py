@@ -44,6 +44,27 @@ def column_for(sheet, heading):
     return next(cell.column for cell in sheet[1] if cell.value == heading)
 
 
+class DashboardTransferTests(unittest.TestCase):
+    def test_cancelling_a_preview_does_not_start_another_reply(self):
+        for at_headers in (True, False):
+            with self.subTest(at_headers=at_headers):
+                handler = object.__new__(web_app.Handler)
+                handler.close_connection = False
+                handler.wfile = BytesIO()
+                with patch.object(handler, 'end_headers', side_effect=ConnectionResetError if at_headers else None) as headers, \
+                        patch.object(handler.wfile, 'write', side_effect=ConnectionAbortedError) as write:
+                    handler._finish_response(b'preview')
+                    self.assertTrue(handler.close_connection)
+                    headers.assert_called_once()
+                    self.assertEqual(write.call_count, 0 if at_headers else 1)
+
+    def test_unrelated_output_errors_are_not_hidden(self):
+        handler = object.__new__(web_app.Handler)
+        with patch.object(handler, 'end_headers', side_effect=OSError('output failed')):
+            with self.assertRaisesRegex(OSError, 'output failed'):
+                handler._finish_response(b'preview')
+
+
 class ProductionEdgeTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

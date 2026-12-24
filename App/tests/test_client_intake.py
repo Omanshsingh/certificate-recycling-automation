@@ -207,7 +207,7 @@ class ClientIntakeTests(unittest.TestCase):
         finally:
             book.close()
 
-    def test_new_material_blocks_show_cod_lines_even_when_source_layout_was_merged(self):
+    def test_new_material_blocks_hide_internal_cod_lines_even_when_source_layout_was_merged(self):
         book = load_workbook(self.paths[0]); sheet, _, cols = select_register(book)
         sheet.cell(3, cols['item'] + 1, 'Older second asset')
         sheet.cell(3, cols['weight'] + 1, 2)
@@ -223,8 +223,8 @@ class ClientIntakeTests(unittest.TestCase):
             col = cols[key] + 1
             self.assertFalse(any(a.min_col <= col <= a.max_col for a in sheet.merged_cells.ranges))
             for row in range(added['source_row'], added['source_row'] + 2):
-                self.assertEqual(sheet.cell(row, col).border.bottom.style, 'thin')
-                self.assertEqual(sheet.cell(row + 1, col).border.top.style, 'thin')
+                self.assertIsNone(sheet.cell(row, col).border.bottom.style)
+                self.assertIsNone(sheet.cell(row + 1, col).border.top.style)
         book.close()
 
     def test_layout_merges_totals_and_dropdowns_are_cloned_without_previous_values(self):

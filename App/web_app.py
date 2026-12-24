@@ -108,7 +108,9 @@ def remember_workbook_added_at(plant, sn, stamp=None, source_path=''):
     with CLIENT_ADDED_TIMES_LOCK:
         data = _read_client_added_times()
         existing = data['records'].get(key)
-        value = existing or stamp or datetime.now().astimezone().isoformat(timespec='milliseconds')
+        # A backdated addition may take a serial previously used by a different
+        # inward. The add journal's timestamp belongs to the actual request.
+        value = stamp or existing or datetime.now().astimezone().isoformat(timespec='milliseconds')
         data['records'][key] = value
         try:
             save_json(_client_added_times_path(), data)
@@ -117,7 +119,42 @@ def remember_workbook_added_at(plant, sn, stamp=None, source_path=''):
     return value
 
 
-def attach_client_added_times(rows, *, scan_complete=False):
+def _moved_addition_times(workbook_rows):
+    """Follow the workbook's request links when date ordering reassigns SNs."""
+    from inward_serials import links_from
+    from zipfile import BadZipFile
+    folder = ROOT / 'Data' / 'Client Additions'
+    if not folder.is_dir():
+        return {}, set()
+    sources = {(row['plant'], row.get('file')) for row, _ in workbook_rows if row.get('file')}
+    moved = {}
+    obsolete = set()
+    for plant, source in sources:
+        try:
+            additions = links_from(source).get('additions', {})
+        except (OSError, ValueError, BadZipFile):
+            continue
+        for request, current in additions.items():
+            if not re.fullmatch(r'[0-9a-f]{32}', request):
+                continue
+            try:
+                journal = json.loads((folder / f'{request}.json').read_text(encoding='utf-8'))
+                if (not isinstance(journal, dict) or journal.get('plant') != plant
+                        or not isinstance(journal.get('path'), str)
+                        or Path(journal['path']).resolve() != Path(source).resolve()):
+                    continue
+            except (OSError, ValueError):
+                continue
+            stamp = journal.get('created_at')
+            if not isinstance(stamp, str) or not stamp:
+                continue
+            if current:
+                moved[_added_time_key(plant, current, source)] = stamp
+            obsolete.add((plant, source, stamp))
+    return moved, obsolete
+
+
+def attach_client_added_times(rows, *, scan_complete=False, persist=True):
     """Attach saved add times; mark legacy workbook rows as unknown on first scan."""
     workbook_rows = []
     for row in rows:
@@ -137,18 +174,24 @@ def attach_client_added_times(rows, *, scan_complete=False):
         changed = False
         now = datetime.now().astimezone().isoformat(timespec='milliseconds')
         baseline_initialized = data['baseline_initialized']
+        moved, obsolete = _moved_addition_times(workbook_rows)
         for row, key in workbook_rows:
-            if key not in records:
+            if key not in records and persist:
                 # The first scan cannot recover dates for existing Excel rows.
                 # New rows discovered after that scan receive a first-seen time.
                 records[key] = now if baseline_initialized else ''
                 changed = True
-            stamp = records[key]
+            stamp = records.get(key, '')
+            old_entry = (row['plant'], row.get('file'), stamp) in obsolete
+            stamp = moved.get(key, '' if old_entry else stamp)
+            if persist and records.get(key) != stamp:
+                records[key] = stamp
+                changed = True
             row['added_at'] = stamp if isinstance(stamp, str) else ''
-        if scan_complete and not baseline_initialized:
+        if scan_complete and persist and not baseline_initialized:
             data['baseline_initialized'] = True
             changed = True
-        if scan_complete:
+        if scan_complete and persist:
             present = {key for _, key in workbook_rows}
             stale = [key for key in records if key not in present]
             if stale:
@@ -260,8 +303,12 @@ def merge_added_workbook_row(expected_revision, row, state=None):
     if existing is None:
         rows.append(copy.deepcopy(row))
     else:
+        # Report.add omits these keys once the problem has been corrected.
+        for key in ('system_alert', 'issue_code'):
+            existing.pop(key, None)
         existing.update(copy.deepcopy(row))
-    state['scan_complete'] = True
+    # A single saved inward cannot certify the rest of either register.
+    state['review'] = sum(item.get('outcome') == 'needs_review' for item in rows)
     return state
 
 
@@ -748,28 +795,13 @@ def add_client(body):
         try:
             latest = latest_result()
             apply_inward_number_changes(latest, plant, serial_changes, saved_batches)
-            cached_rows = latest.setdefault('rows', [])
-            key = (plant, str(batch['case_id']).strip().casefold())
-            existing = next((item for item in cached_rows if item.get('source_kind') != 'manual'
-                             and (item.get('plant'), str(item.get('sn')).strip().casefold()) == key), None)
-            if existing is None:
-                cached_rows.append(report.rows[0])
-            else:
-                existing.update(report.rows[0])
-            latest['scan_complete'] = True
+            merge_added_workbook_row(None, report.rows[0], latest)
             save_json(RESULTS_PATH, latest)
         except (OSError, ValueError):
             state['setup_warning'] = 'Client added to Excel. The dashboard will update when you refresh.'
         remember_workbook_stamp()
     else:
-        try:
-            state = refresh()
-        except Exception as exc:
-            try:
-                state = latest_result()
-            except Exception:
-                state = {'rows':[], 'scan_complete':False}
-            state = dict(state, setup_warning=f'Client added to Excel, but the dashboard could not refresh: {exc}. Refresh before adding it again.')
+        state = post_commit_state(refresh, saved_message='Client added to Excel')
     if journal.get('destruction_record_id'):
         _sync_linked_recycling_completion(journal['destruction_record_id'])
         state = merge_manual_record_state(None, journal['destruction_record_id'], state) or state
@@ -885,7 +917,7 @@ def refresh(paths=None, *, force=False):
             previous = latest_result()
             if (reusable_workbook_report(previous) and workbook_report_matches(previous, paths)
                     and isinstance(previous.get('certificate_inventory'), dict)):
-                state = workspace_state(recheck_obsolete=False, inventory=previous['certificate_inventory'])
+                state = workspace_state(recheck_obsolete=False, inventory=previous['certificate_inventory'], record_added_times=True)
                 state['already_up_to_date'] = True
                 return state
     except (OSError, ValueError, TypeError):
@@ -896,7 +928,7 @@ def refresh(paths=None, *, force=False):
     try:
         run(paths, ROOT, check_only=True, progress=None, report_sink=checked, check_timings=timings)
         dashboard_started = time.perf_counter()
-        state = workspace_state(recheck_obsolete=False, inventory=checked.get('certificate_inventory'))
+        state = workspace_state(recheck_obsolete=False, inventory=checked.get('certificate_inventory'), record_added_times=True)
         timings['dashboard'] = time.perf_counter() - dashboard_started
     finally:
         try:
@@ -932,7 +964,7 @@ def disconnected_workbook_state(inventory=None):
     reset_path = ROOT / 'Data' / 'History Reset.json'
     inventory = inventory if inventory is not None else scan_inventory(ROOT)
     rows = current_pdf_rows(manual_rows(ROOT))
-    attach_client_added_times(rows, scan_complete=False)
+    attach_client_added_times(rows, scan_complete=False, persist=False)
     return {'rows': rows, 'scan_complete': False,
             'numbering': numbering_plan([], load_settings(ROOT), ROOT / 'Certificates', inventory=inventory),
             'workbooks_disconnected': True, 'created': 0, 'review': 0,
@@ -941,7 +973,7 @@ def disconnected_workbook_state(inventory=None):
             'history_reset': json.loads(reset_path.read_text(encoding='utf-8')).get('id', '') if reset_path.exists() else ''}
 
 
-def workspace_state(recheck_obsolete=True, inventory=None):
+def workspace_state(recheck_obsolete=True, inventory=None, *, record_added_times=False):
     refresh_pending = False
     try:
         reconcile_manual(ROOT)
@@ -997,7 +1029,8 @@ def workspace_state(recheck_obsolete=True, inventory=None):
     report['rows'] = rows
     if refresh_pending:
         report['refresh_pending'] = True
-    attach_client_added_times(rows, scan_complete=report.get('scan_complete') is True and not refresh_pending)
+    attach_client_added_times(rows, scan_complete=report.get('scan_complete') is True and not refresh_pending,
+                              persist=record_added_times)
     return workbook_display_scope(report, slots)
 
 
@@ -1787,6 +1820,11 @@ def complete_workbook_record(body):
         # The status has committed. Keep its acknowledgement even if rereading
         # another workbook or rebuilding the report fails afterwards.
         app_status = status_value(restored if recycling_done else actual_target)
+        if app_status == 'completed':
+            # Keep the accepted warnings visible in the certificate history.
+            # They no longer require action after a verified completion.
+            row.pop('system_alert', None)
+            row.pop('issue_code', None)
         row.update(certificate_status=app_status, outcome=app_status, reminder_due=False, overdue=False,
                    recycling_completed_pending_hdd=recycling_done,
                    detail=('Recycling has been sent; Data Destruction is still pending.' if recycling_done else
@@ -2570,7 +2608,11 @@ def post_commit_state(read_state, *, saved_message='Certificate saved successful
                 state = latest_result()
             except Exception:
                 state = {'rows': [], 'scan_complete': False}
-        return dict(state, setup_warning=f'{saved_message}, but the dashboard could not refresh: {exc}. Do not repeat the save; refresh after correcting the issue.')
+        # The previous report may predate this write. Never let it authorize
+        # another edit or appear to be the result of a complete new scan.
+        WORKBOOK_CHECK_STAMPS.pop(str(ROOT), None)
+        return dict(state, refresh_pending=True, scan_complete=False,
+                    setup_warning=f'{saved_message}, but the dashboard could not refresh: {exc}. Do not repeat the save; refresh after correcting the issue.')
 
 
 def certificate_outputs(rows):
@@ -2689,6 +2731,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, _format, *_args):
         return
 
+    def _finish_response(self, payload):
+        # Navigation or a replaced preview can cancel a response mid-transfer.
+        # The operation has already finished. Never send a second HTTP reply.
+        try:
+            self.end_headers()
+            self.wfile.write(payload)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
+
     def send_json(self, value, status=200):
         global WORKSPACE_STATE_CACHE
         if isinstance(value, dict) and status < 400:
@@ -2713,7 +2764,8 @@ class Handler(BaseHTTPRequestHandler):
                             warning = 'The last reminder action could not finish. Check Settings → Reminder options and try again.'
                             if warning not in str(state.get('setup_warning', '')):
                                 state['setup_warning'] = ' '.join(filter(None, [state.get('setup_warning'), warning]))
-                        WORKSPACE_STATE_CACHE = (revision, copy.deepcopy(state))
+                        WORKSPACE_STATE_CACHE = (None if state.get('refresh_pending')
+                                                 else (revision, copy.deepcopy(state)))
                 except (OSError, ValueError):
                     value.setdefault('workspace_revision', None)
             state = value.get('state')
@@ -2725,8 +2777,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(payload)
+        self._finish_response(payload)
 
     def send_error_json(self, exc, status=400):
         self.send_json({"error": operation_error_message(exc)}, status)
@@ -2783,8 +2834,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(payload)
+            self._finish_response(payload)
         except OSError as exc:
             self.send_error_json(exc, 500)
 
@@ -2910,8 +2960,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(image)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
-            self.end_headers()
-            self.wfile.write(image)
+            self._finish_response(image)
             return
         if path.startswith('/api/certificates/'):
             relative_path = unquote(path[len('/api/certificates/'):])
@@ -2932,8 +2981,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(payload)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
-            self.end_headers()
-            self.wfile.write(payload)
+            self._finish_response(payload)
             return
         preview_page_match = re.fullmatch(r'/previews/([a-f0-9]{32})(?:/page/([1-9][0-9]{0,3}))?\.png', path)
         if preview_page_match:
@@ -2951,25 +2999,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(payload)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
-            self.end_headers()
-            self.wfile.write(payload)
+            self._finish_response(payload)
             return
         preview_match = re.fullmatch(r"/previews/([a-f0-9]{32})\.pdf", path)
         if preview_match:
             from preview_store import touch_preview
             touch_preview(ROOT, preview_match[1])
             destination = ROOT / "Data" / "Previews" / f"{preview_match[1]}.pdf"
-            if not destination.is_file():
+            try:
+                payload = destination.read_bytes()
+            except FileNotFoundError:
                 self.send_error(404)
                 return
-            payload = destination.read_bytes()
+            except OSError:
+                self.send_error_json('The preview PDF is unavailable. Preview the certificate again.', 500)
+                return
             self.send_response(200)
             self.send_header("Content-Type", 'application/pdf')
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(payload)
+            self._finish_response(payload)
             return
 
         self.send_error(404)
@@ -3130,7 +3180,7 @@ class Handler(BaseHTTPRequestHandler):
                 identifier = save_draft(ROOT, body.get("plant"), body.get("details"), body.get("record_id"),
                                         expected_revision=body.get('expected_revision'))
                 workbook_changed = _sync_linked_recycling_completion(identifier)
-                state = post_commit_state(lambda: refresh(force=True) if workbook_changed else workspace_state,
+                state = post_commit_state(lambda: refresh(force=True) if workbook_changed else workspace_state(),
                                           saved_message='Draft saved successfully')
                 self.send_json({"record_id": identifier, "state": state})
             elif parsed.path == "/api/manual/generate":

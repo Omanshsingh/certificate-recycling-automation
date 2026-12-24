@@ -224,6 +224,16 @@ class InwardSerialTests(unittest.TestCase):
     def test_repeated_backdated_additions_and_lost_response_follow_the_same_client(self):
         first, first_body = self.add(2)
         second, _ = self.add(1, 'b')
+        def added_times(state):
+            return {r['supplier']: r.get('added_at') for r in state['rows'] if r.get('plant') == 'plant1'}
+        initial = added_times(first['state'])['Backdated a']
+        later = added_times(second['state'])['Backdated b']
+        self.assertTrue(initial and later)
+        self.assertGreater(later, initial)
+        self.assertEqual(added_times(second['state'])['Backdated a'], initial)
+        for state in (web_app.workspace_state(False), web_app.refresh(force=True)):
+            self.assertEqual(added_times(state)['Backdated a'], initial)
+            self.assertEqual(added_times(state)['Backdated b'], later)
         self.assertEqual(second['client']['sn'], '5')  # Same date goes after the existing first entry.
         retried = web_app.add_client(first_body)
         self.assertEqual(retried['client']['sn'], '6')
