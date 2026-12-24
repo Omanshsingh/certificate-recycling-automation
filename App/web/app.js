@@ -2656,7 +2656,6 @@ function wireListPages(list) {
       showListPage(list, target[action]);
     });
   }
-  $(prefix + 'go').addEventListener('click', () => jumpToListPage(input, list));
   input.addEventListener('keydown', event => {
     if (event.key === 'Enter') { event.preventDefault(); jumpToListPage(input, list); }
   });
