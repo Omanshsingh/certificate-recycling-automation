@@ -121,7 +121,7 @@ def _raw_records(stamp):
 
 
 @lru_cache(maxsize=4)
-def _projected_records(root, stamp, links_json, deletion_stamp=()):
+def _projected_records(root, stamp, links_json, deletion_stamp=(), cancellation_stamp=()):
     from inward_serials import project_receipts
     records = project_receipts(root, deepcopy(_raw_records(stamp)), links=json.loads(links_json))
     # Ownership follows an explicitly converted PDF; historical files stay immutable.
@@ -140,6 +140,19 @@ def _projected_records(root, stamp, links_json, deletion_stamp=()):
     for row in records:
         if row.get('id') in deleted:
             row.update(state='deleted', deleted_by=deleted[row['id']])
+    cancelled = {}
+    for name, signature in cancellation_stamp:
+        event = json.loads(Path(name).read_text(encoding='utf-8'))
+        if event['state'] == 'complete':
+            for identifier in event['receipt_ids']:
+                cancelled[identifier] = event
+    for row in records:
+        event = cancelled.get(row.get('id'))
+        if event:
+            row.update(state='cancelled', cancelled_by=event['id'], cancelled_at=event['completed_at'],
+                       cancelled_operator=event['operator'])
+            if row['id'] == event['receipt_id']:
+                row['cancelled_archive'] = event['archive']
     index = {(row.get('source_kind'), row.get('plant'),
               str(row.get('key')).strip().casefold() if row.get('source_kind') == 'workbook' else str(row.get('key'))): row
              for row in records if row.get('state') == 'complete'}
@@ -152,7 +165,9 @@ def _receipt_snapshot(root):
     stamp = tuple((str(path), file_signature(path)) for path in sorted((root / 'Data' / 'Issuance History').glob('*.json')))
     links_json = json.dumps(workspace_links(root), sort_keys=True)
     deletions = tuple((str(path), file_signature(path)) for path in sorted((root/'Data'/'Entry Deletions').glob('*.json')))
-    return _projected_records(str(root), stamp, links_json, deletions)
+    cancellations = tuple((str(path), file_signature(path)) for path in sorted(
+        (root/'Data'/'Certificate Cancellations').glob('*.json')))
+    return _projected_records(str(root), stamp, links_json, deletions, cancellations)
 
 
 def audit_records(root):
@@ -276,6 +291,12 @@ class IssuanceTransaction:
                  companion_source=None, converted_from=None, external_upload=False, retain_existing=False,
                  external_replacement=False, assigned_upload_cod=False):
         self.root = Path(root).resolve()
+        # Also protect explicit CODs when the PDF inventory has been rebuilt.
+        if (self.root / 'Data' / 'Certificate Cancellations').is_dir():
+            from certificate_inventory import identity
+            if any(r.get('state') == 'cancelled' and identity(r.get('cod')) == identity(cod)
+                   for r in audit_records(self.root)):
+                raise ValueError(f'COD {cod} was cancelled and is reserved. Choose a new number.')
         self.id = uuid.uuid4().hex
         self.folder = self.root / 'Data' / 'Issuance Recovery' / self.id
         self.path = self.root / 'Data' / 'Issuance History' / f'{self.id}.json'
@@ -501,9 +522,11 @@ def recover_issuances(root):
     from workflow_support import load_settings
     configured = {str(Path(value).resolve()) for value in load_settings(root).get('workbook_paths', []) if value}
     from entry_deletion import recover_entry_deletions
-    recovered = recover_entry_deletions(root)
+    from certificate_cancellation import recover_cancellations
+    recovered = recover_cancellations(root)
+    recovered.extend(recover_entry_deletions(root))
     for data in audit_records(root):
-        if data.get('state') in {'complete', 'rolled_back', 'deleted'}:
+        if data.get('state') in {'complete', 'rolled_back', 'deleted', 'cancelled'}:
             continue
         identifier = data.get('id', '')
         if not isinstance(identifier, str) or not __import__('re').fullmatch(r'[a-f0-9]{32}', identifier):

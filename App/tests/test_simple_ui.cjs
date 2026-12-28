@@ -4891,3 +4891,111 @@ test('Pasting short Excel dates and ISO dates preserves day, month and century',
   }
   assert.equal(h.ui.normalizeDate(format('2011-02-29')), '');
 });
+
+test('Cancel certificate asks for the exact COD and sends only the selected record after confirmation', async () => {
+  for (const manual of [true, false]) {
+    const h=harness({fetch:async (url,options)=>{
+      const body=JSON.parse(options.body);
+      return {ok:true,json:async()=>body.confirmed ? {cancelled:true,state:{rows:[]}}
+        : {requires_confirmation:true,assignments:[{supplier:'Sample client'}],review_token:'review-token'}};
+    }});
+    h.ui.wire();
+    vm.runInContext('setBusy = () => {}; setState = state => { app.state = state; };',h.context);
+    h.ui.app.workspaceRevision='selected-revision';
+    const rows=[{sn:'123',plant:'plant1',certificate_no:'0012',pdf_filename:'0012_client.pdf',certificate_status:'completed'},
+      {sn:'123',record_id:'linked',source_kind:'manual',plant:'plant1',certificate_type:'destruction',
+       certificate_no:'0023',pdf_filename:'0023_client_HDD.pdf',certificate_status:'generated'}];
+    h.ui.app.state.rows=rows;
+    const i=Number(manual);
+    const button=all(h.ui.makeActions(rows[i],i),node=>node.dataset?.action==='cancel-certificate')[0];
+    assert.ok(button);
+    for (const approve of [false,true]) {
+      const pending=h.ui.handleAction(button);
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.match(h.controls.get('#action-confirmation-title').textContent,manual?/HDD.*0023/:/Recycling.*0012/);
+      assert.match(h.controls.get('#action-confirmation-message').textContent,/Sample client.*Plant 1.*123.*N\/A/);
+      h.ui.app.workspaceRevision='other';
+      if (approve) h.controls.get('#confirm-action').dispatch('click');
+      else h.controls.get('#action-confirmation-modal').close();
+      await pending;
+      assert.equal(h.ui.app.completionBusy,false);
+      if (!approve) {
+        assert.equal(h.requests.length,1);
+        assert.equal(h.requests[0].payload.confirmed,undefined);
+        h.ui.app.workspaceRevision='selected-revision';
+      }
+    }
+    assert.equal(h.requests.length,3);
+    const last=h.requests.at(-1);
+    assert.equal(last.endpoint,'/api/certificates/cancel');
+    assert.equal(last.payload.cod,rows[i].certificate_no);
+    assert.equal(last.payload.review_token,'review-token');
+    assert.equal(last.payload.expected_revision,'selected-revision');
+    assert.equal(last.payload.record_id,manual?'linked':undefined);
+    assert.equal(last.payload.sn,manual?undefined:'123');
+  }
+});
+
+test('Only current app certificates offer cancellation', () => {
+  const h=harness();
+  const row={sn:'123',plant:'plant1',certificate_no:'0031',pdf_filename:'0031_client.pdf',certificate_status:'generated'};
+  for (const changes of [{historical_archive:true},{certificate_status:'na'},{certificate_status:'ready'},
+    {duplicate_serial_number:true},{pdf_missing:true},{cancel_verified:false},{uploaded_pdf_sha256:'external'},{external_pdf:{path:'external.pdf'}}]) {
+    assert.equal(all(h.ui.makeActions({...row,...changes},0),n=>n.dataset?.action==='cancel-certificate').length,0);
+  }
+});
+
+test('Editing recycling leaves an N/A HDD untouched and shows how to restore it', () => {
+  const h=harness(), form=editing(h);
+  h.ui.app.editor.existing=true;
+  const request={source_kind:'manual',record_id:'request',certificate_type:'destruction',certificate_status:'na',
+    destruction_source:{plant:'plant1',case_id:'1001'}};
+  h.ui.wire();
+  h.ui.app.state.rows=[linkedBase,request];
+  h.ui.updateDestructionChoice();
+  assert.equal(h.controls.get('#remove-destruction-request').hidden,true);
+  assert.equal(h.controls.get('#open-companion-certificate').hidden,true);
+  assert.match(h.controls.get('#destruction-issued-label').textContent,/N\/A/);
+  assert.match(h.controls.get('#destruction-choice-status').textContent,/Undo N\/A/);
+  assert.equal(h.ui.detailsBody(form).data_destruction_needed,undefined);
+});
+
+test('Company and weight slip suggestions use current rows, deduplicate and allow new values', () => {
+  const h = harness();
+  h.context.Event = class { constructor(type) { this.type = type; } };
+  h.ui.wire();
+  for (const [field, query, first, second] of [
+    ['supplier', 'sample', 'Sample Client', 'Another Sample'],
+    ['weight_slip_scale', '012', '012-34', 'Slip 012']
+  ]) {
+    const input = h.controls.get('#' + field);
+    const list = h.controls.get('#' + field + '-suggestions');
+    input.maxLength = 500;
+    input.dispatchEvent = event => input.dispatch(event.type);
+    h.ui.app.state.rows = [
+      {raw_details:{[field]:second}}, {[field]:first}, {[field]:'  ' + first.toUpperCase() + '  '},
+      {[field]:'unrelated'}, {[field]:''}
+    ];
+    input.value = query;
+    input.dispatch('focus');
+    assert.deepEqual(list.children.map(option => option.textContent), [first, second]);
+    input.dispatch('keydown', {key:'ArrowDown', preventDefault() {}});
+    input.dispatch('keydown', {key:'Enter', preventDefault() {}});
+    assert.equal(input.value, first);
+    assert.equal(list.hidden, true);
+    input.value = query;
+    input.dispatch('input');
+    list.children[1].dispatch('click');
+    assert.equal(input.value, second);
+    assert.equal(list.hidden, true);
+    h.ui.app.state.rows = [{[field]:'New workbook'}];
+    input.value = query;
+    input.dispatch('input');
+    assert.equal(list.hidden, true);
+    assert.equal(input.value, query);
+    input.value = '';
+    input.readOnly = true;
+    input.dispatch('focus');
+    assert.equal(list.hidden, true);
+  }
+});

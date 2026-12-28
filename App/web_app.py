@@ -660,6 +660,31 @@ def workbook_history_scope(history, slots, rows=None):
     return [entry for entry in history if visible(entry)]
 
 
+def recent_certificate_activity(slots):
+    rows = checked_display_report(slots)['rows']
+    records = audit_records(ROOT)
+    history = workbook_history_scope(records, slots, rows)
+    # Workbook-only history normally omits local records. Include a cancellation
+    # only for an HDD verified against a currently visible inward.
+    if workbook_only_mode(load_settings(ROOT), slots):
+        active = {(r.get('plant'), r.get('record_id')) for r in _connected_hdd_rows(rows, manual_rows(ROOT))}
+        connected = {f'plant{i}': path for i, path in enumerate(slots, 1) if path is not None}
+        history.extend(r for r in records if r.get('cancelled_archive') and r.get('source_kind') == 'manual'
+                       and (r.get('plant'), r.get('key')) in active and r.get('source_path')
+                       and Path(r['source_path']).resolve() == connected.get(r.get('plant')))
+
+    def event_time(record):
+        stamp = record.get('cancelled_at') or record.get('completed_at') or record.get('started_at')
+        try:
+            return datetime.fromisoformat(str(stamp)).timestamp()
+        except (ValueError, OSError, OverflowError):
+            return 0
+
+    # A corrected certificate can have several issue receipts but only one cancellation.
+    return sorted((r for r in history if r.get('state') != 'cancelled' or r.get('cancelled_archive')),
+                  key=event_time)[-50:]
+
+
 class ClientAddRequestEnded(ValueError):
     """The current request ID cannot be used for another add."""
 
@@ -851,7 +876,9 @@ def startup_state_snapshot():
             state = checked_display_report(slots)
         except (OSError, ValueError, TypeError):
             state = waiting_for_workbooks()
-    if state.get('awaiting_workbooks'):
+    # A disk-only snapshot lacks the revision and the local HDD rows. A
+    # previous background check must not suppress this tab's first full sync.
+    if not revision or state.get('awaiting_workbooks'):
         WORKBOOK_CHECK_STAMPS.pop(str(ROOT), None)
 
     state['startup_snapshot'] = True
@@ -1001,12 +1028,17 @@ def workspace_state(recheck_obsolete=True, inventory=None, *, record_added_times
     inventory = inventory if isinstance(inventory, dict) else scan_inventory(ROOT)
     report = workbook_display_scope(report, slots)
     workbook_rows = [row for row in report['rows'] if row.get('source_kind') != 'manual']
-    history = workbook_history_scope(audit_records(ROOT), slots, workbook_rows)
+    receipts = audit_records(ROOT)
+    history = workbook_history_scope(receipts, slots, workbook_rows)
     report['scan_complete'] = report.get('scan_complete') is True and set(
         report.get('observed_sources', ())) == set(connected)
-    local_rows = manual_rows(ROOT, history=history)
+    local_rows = manual_rows(ROOT, history=receipts)
     if workbook_only:
         local_rows = list(_connected_hdd_rows(workbook_rows, local_rows))
+        # A verified HDD still needs its receipt to distinguish a generated
+        # certificate from an uploaded one, even in workbook-only mode.
+        linked_ids = {row.get('record_id') for row in local_rows}
+        history.extend(r for r in receipts if r.get('source_kind') == 'manual' and r.get('key') in linked_ids)
     rows = current_pdf_rows(workbook_rows + local_rows, inventory=inventory, history=history)
     if recheck_obsolete and not refresh_pending:
         missing_pdf = any(not row.get('historical_archive')
@@ -1142,6 +1174,7 @@ def current_pdf_rows(rows, *, inventory=None, history=None):
                 continue
             row['pdf_filename'] = path.name
             row['pdf_relative_path'] = current.relative_to(folder).as_posix()
+            row['cancel_verified'] = bool(receipt and receipt.get('id') and not receipt.get('external_upload'))
             uploaded_digest = ((receipt or {}).get('pdf_sha256') if (receipt or {}).get('external_upload')
                                else (row.get('external_pdf') or {}).get('sha256'))
             if uploaded_digest:
@@ -2905,8 +2938,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/history':
             try:
                 slots = workbook_slots(load_settings(ROOT)['workbook_paths'])
-                history = workbook_history_scope(audit_records(ROOT), slots, checked_display_report(slots)['rows'])
-                self.send_json({'history': history[-50:], 'changed': False})
+                self.send_json({'history': recent_certificate_activity(slots), 'changed': False})
             except (OSError, ValueError) as exc:
                 self.send_error_json(exc)
             return
@@ -3122,6 +3154,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(save_inward_changes(body))
             elif parsed.path == '/api/clients/resolve-issued-changes':
                 self.send_json(resolve_issued_excel_changes(body))
+            elif parsed.path == '/api/certificates/cancel':
+                from certificate_cancellation import cancel_certificate
+                result = cancel_certificate(ROOT, body)
+                if result.get('cancelled'):
+                    WORKSPACE_STATE_CACHE = None
+                    WORKBOOK_CHECK_STAMPS.pop(str(ROOT), None)
+                    result['state'] = post_commit_state(rebuild_history_state,
+                        saved_message='Certificate cancelled', fallback_state=waiting_for_workbooks())
+                self.send_json(result)
             elif parsed.path == '/api/clients/status':
                 self.send_json(update_inward_status(body))
             elif parsed.path == '/api/certificates/link-external':

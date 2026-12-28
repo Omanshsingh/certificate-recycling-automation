@@ -235,7 +235,7 @@ def _reserved_sequences(batches, settings, output_folder, *, inventory=None, leg
         for value in entry['cods']:
             reserve(value)
     for entry in audit_records(root):
-        if entry.get('state') in {'complete', 'source_committed', 'deleted'}:
+        if entry.get('state') in {'complete', 'source_committed', 'deleted', 'cancelled'}:
             reserve(entry.get('cod'))
     for path in (root / 'Data' / 'Entry Deletions').glob('*.json'):
         deletion = json.loads(path.read_text(encoding='utf-8'))
@@ -463,7 +463,7 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
         if read_only_preflight:
             from backup_service import check_restore_health
             check_restore_health(root)
-            if any(entry.get('state') not in {'complete', 'rolled_back', 'deleted'} for entry in audit_records(root)):
+            if any(entry.get('state') not in {'complete', 'rolled_back', 'deleted', 'cancelled'} for entry in audit_records(root)):
                 raise ValueError('A previous certificate save needs recovery. Refresh the app, then try again.')
         else:
             recover_issuances(root)

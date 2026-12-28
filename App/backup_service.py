@@ -684,6 +684,18 @@ def _validate_staged(root, manifest, stage):
     allowed_sources = {_identity(p) for p in configured if p is not None}
     allowed_sources.add(_identity(root / "Data" / "Custom Certificates.json"))
     for relative in entries:
+        if relative.startswith('Data/Certificate Cancellations/') and relative.endswith('.json'):
+            cancellation = read_json(relative)
+            identifier = cancellation.get('id')
+            if (not isinstance(identifier, str) or not re.fullmatch(r'[a-f0-9]{32}', identifier)
+                    or relative != f'Data/Certificate Cancellations/{identifier}.json'
+                    or cancellation.get('state') not in {'complete', 'rolled_back'}):
+                raise BackupError('Finish the interrupted certificate cancellation before restoring.')
+            if cancellation['state'] == 'complete':
+                archive = cancellation.get('archive')
+                if (not isinstance(archive, str) or not archive.startswith(f'Data/Archive/Cancelled Certificates/{identifier}/')
+                        or archive not in entries or entries[archive][1]['sha256'] != cancellation.get('pdf_sha256')):
+                    raise BackupError('The cancelled certificate archive is missing or has changed.')
         if relative.startswith('Data/Entry Deletions/') and relative.endswith('.json'):
             deletion = read_json(relative)
             identifier = deletion.get('id')
@@ -762,6 +774,7 @@ def _active_restore_file(relative):
              or lower[:2] == ["data", "issuance history"] and Path(relative).suffix.casefold() == ".json"
              or lower[:2] in (["data", "issuance recovery"], ["data", "working drafts"],
                               ["data", "entry deletions"], ["data", "entry deletion recovery"],
+                              ["data", "certificate cancellations"],
                               ["data", "inward removals"])
              or lower == ["data", "custom certificates.json"]))
 

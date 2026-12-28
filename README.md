@@ -28,6 +28,15 @@ inward marked **N/A**, use **Review & edit → Save to Excel**. The inward keeps
 **Undo N/A** checks the inward details and restores **Ready** or **Alert**. For an
 unissued app-only certificate, **Undo N/A** restores its previous status.
 
+If you issued a certificate by mistake, choose **Companies > Cancel certificate**
+on its row. Check the type, client and COD before confirming. The app verifies
+the original PDF and issue history, marks just that certificate **N/A**, clears
+its COD and date, and moves the PDF to `Data/Archive/Cancelled Certificates`.
+The other certificate keeps its number, date, PDF and status. Excel's shared
+status reflects the remaining work. Copies already sent cannot be recalled.
+The cancelled number stays reserved. **Undo N/A** lets you issue a new
+certificate with a new number.
+
 The [stability plan](App/docs/STABILITY_PLAN.md) describes the longer-term local
 record store and reconciliation design that supports continued manual Excel edits.
 

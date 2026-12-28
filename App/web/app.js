@@ -9,6 +9,7 @@ revisionEndpoints.add('/api/entries/delete-preview'); revisionEndpoints.add('/ap
 revisionEndpoints.add('/api/entries/restore');
 revisionEndpoints.add('/api/clients/status'); revisionEndpoints.add('/api/certificates/link-external');
 revisionEndpoints.add('/api/certificates/save-upload');
+revisionEndpoints.add('/api/certificates/cancel');
 revisionEndpoints.add('/api/certificates/save-upload-details');
 function hasInward(row) { return row && !row.historical_archive && !isManual(row) && ['plant1','plant2'].includes(row.plant) && String(row.sn || '').trim(); }
 function missingFollowup(row) { return hasInward(row) ? Object.keys(followupFields).filter(key => !String(row[key] || '').trim()) : []; }
@@ -2493,6 +2494,13 @@ function deletionAction(row, index, action) {
   return remove;
 }
 
+function canCancelCertificate(row) {
+  return Boolean(row.cancel_verified !== false && row.pdf_filename && row.certificate_no && !row.external_pdf && !row.uploaded_pdf_sha256
+    && !row.pdf_missing && !row.historical_archive && !recordIdentityIssue(row)
+    && ['generated', 'generated_manual', 'completed'].includes(stateOf(row))
+    && (isManual(row) ? row.record_id : hasInward(row)));
+}
+
 function makeActions(row, index) {
   const td = element('td', 'queue-actions');
   const wrap = element('div', 'row-actions');
@@ -2533,6 +2541,11 @@ function makeActions(row, index) {
       }
     }
   }
+  if (canCancelCertificate(row)) {
+    const cancel = actionButton('Cancel certificate', 'cancel-certificate', index);
+    cancel.setAttribute('aria-label', 'Cancel ' + templateLabel(row) + ' certificate ' + row.certificate_no + ' for ' + row.supplier);
+    wrap.append(cancel);
+  }
   if (canSetPrimaryCertificateStatus(row) || (isManual(row) && row.record_id && !recordIdentityIssue(row) && !certificateWasGenerated(row))) {
     const state = stateOf(row);
     if (state === 'na') wrap.append(actionButton('Undo N/A', 'undo-na', index));
@@ -2550,13 +2563,12 @@ function makeActions(row, index) {
       wrap.append(deletionAction(row,index,'remove-inward'));
     }
   }
-  const main = element('div', 'row-actions-main');
-  const extra = element('div', 'row-actions-extra');
-  for (const control of [...wrap.children]) {
-    (main.children.length < 2 && control.tagName?.toLowerCase() !== 'details' && control.tag !== 'details' ? main : extra).append(control);
+  const controls = [...wrap.children];
+  for (let i = 0; i < controls.length; i += 2) {
+    const group = element('div', i ? 'row-actions-extra' : 'row-actions-main');
+    group.append(...controls.slice(i, i + 2));
+    wrap.append(group);
   }
-  if (main.children.length) wrap.append(main);
-  if (extra.children.length) wrap.append(extra);
   td.append(wrap);
   return td;
 }
@@ -3329,7 +3341,7 @@ function bothCertificatesUnchecked() {
 
 function canRemoveDestructionRequest(inward, request) {
   return Boolean(inward && request?.record_id && request.destruction_requested !== false
-    && !app.editor.identityIssue && !inward.hdd_cod_no && !certificateWasGenerated(request)
+    && !app.editor.identityIssue && !inward.hdd_cod_no && stateOf(request) !== 'na' && !certificateWasGenerated(request)
     && !request.pdf_missing && !request.external_pdf && !request.pdf_relative_path
     && (app.editor.template !== 'destruction' || app.editor.recordId === request.record_id));
 }
@@ -3375,12 +3387,13 @@ function updateDestructionChoice(payload = null) {
   const request = available ? editorDestructionRequest() : null;
   const requested = Boolean(request && request.destruction_requested !== false);
   const issued = Boolean(request && certificateWasGenerated(request));
+  const skipped = request && stateOf(request) === 'na';
   $('#destruction-needed-card').hidden = !available || (linkedRequestEditor && !request);
   const checkbox = $('#destruction-needed');
   const existingRequest = requested || issued || linkedRequestEditor;
-  $('#destruction-request-toggle').hidden = issued || linkedRequestEditor;
-  $('#destruction-issued-label').hidden = !issued && !linkedRequestEditor;
-  $('#destruction-issued-label').textContent = issued ? 'Data Destruction certificate' : 'Data Destruction request';
+  $('#destruction-request-toggle').hidden = issued || linkedRequestEditor || Boolean(skipped);
+  $('#destruction-issued-label').hidden = !issued && !linkedRequestEditor && !skipped;
+  $('#destruction-issued-label').textContent = skipped ? 'Data Destruction (HDD) - N/A' : issued ? 'Data Destruction certificate' : 'Data Destruction request';
   $('#destruction-needed-label').textContent = issued ? 'Data Destruction certificate created'
     : requested ? 'Data Destruction request added' : 'Add Data Destruction certificate';
   // The server validates the live workbook identity when the user confirms.
@@ -3417,11 +3430,11 @@ function updateDestructionChoice(payload = null) {
   }
   const companion = $('#open-companion-certificate');
   const companionFooter = $('#companion-certificate-footer');
-  const companionNeeded = linkedRequestEditor ? Boolean(inward && stateOf(inward) !== 'na') : available;
+  const companionNeeded = linkedRequestEditor ? Boolean(inward && stateOf(inward) !== 'na') : available && !skipped;
   companionFooter.hidden = companion.hidden = !companionNeeded || !inward || Boolean(editor?.identityIssue);
   companion.textContent = linkedRequestEditor && inward
     ? `Open ${templateLabel(inward)}` : 'Open Data Destruction (HDD)';
-  $('#destruction-choice-status').textContent = issued
+  $('#destruction-choice-status').textContent = skipped ? 'Use Undo N/A in Companies if HDD is needed again.' : issued
     ? unavailableCertificatePdf(request) ? 'PDF missing. Recreate it with the same certificate number.'
       : stateOf(request) === 'completed' ? 'Marked Completed.' : 'PDF ready to send.'
     : linkedRequestEditor
@@ -4917,7 +4930,8 @@ function detailsBody(form) {
     ...(source === 'workbook' && app.editor.reviewEdits ? {review_edits:true} : {}),
     ...(newExcelDestructionNeeded() ? {data_destruction_needed:true} : {}),
     ...((source === 'workbook' && app.editor.sourceSn != null) || app.editor?.localInwardId
-      || (app.editor?.template === 'destruction' && app.editor?.destructionSource) ? {data_destruction_needed:destructionRequestNeeded()} : {}),
+      || (app.editor?.template === 'destruction' && app.editor?.destructionSource)
+      ? (stateOf(editorDestructionRequest() || {}) === 'na' ? {} : {data_destruction_needed:destructionRequestNeeded()}) : {}),
     ...(source === 'workbook' && app.editor.sourceSn == null ? {create_new:true} : {}),
     use_certificate_weight: source === 'workbook' && Boolean(form.elements.namedItem('use_certificate_weight')?.checked),
     edit_scope: data.get('edit_scope') || 'certificate_only',
@@ -5078,7 +5092,7 @@ async function saveInwardDetails() {
   const payload = detailsBody(form);
   const request = editorDestructionRequest();
   const needed = Boolean(payload.data_destruction_needed);
-  const requestChanged = needed !== Boolean(request && request.destruction_requested !== false);
+  const requestChanged = typeof payload.data_destruction_needed === 'boolean' && needed !== Boolean(request && request.destruction_requested !== false);
   if (bothCertificatesUnchecked() && requestChanged) {
     return saveCertificateChoices(editorInwardRow(), requestChanged, needed);
   }
@@ -5716,7 +5730,7 @@ function renderEditorFollowup() {
   $('#editor-inward-details').hidden = !available;
 }
 
-function wireTransportSuggestions(field) {
+function wireFieldSuggestions(field) {
   const input = $(`#${field}`);
   const list = $(`#${field}-suggestions`);
   const normalize = value => value.trim().replace(/\s+/g, field === 'docket_vehicle_no' ? '' : ' ').toLowerCase();
@@ -5814,10 +5828,49 @@ function settleActionConfirmation(approved = false) {
   if (resolve) resolve(approved);
 }
 
+async function cancelCertificate(row) {
+  if (!canCancelCertificate(row) || app.completionBusy || app.generationBusy || app.backupBusy || app.actionConfirmation) return;
+  const manual = isManual(row);
+  const request = {source_kind:manual ? 'manual' : 'workbook', plant:row.plant ?? null,
+    ...(manual ? {record_id:row.record_id} : {sn:String(row.sn)}),
+    certificate_type:templateId(row), cod:String(row.certificate_no),
+    expected_revision:app.workspaceRevision ?? app.state.workspace_revision ?? ''};
+  const endpoint = '/api/certificates/cancel';
+  const label = request.certificate_type === 'destruction' ? 'HDD' : templateLabel(row);
+  app.completionBusy = true;
+  try {
+    setBusy(true, 'Checking the certificate and PDF...');
+    const review = await api(endpoint, request);
+    setBusy(false);
+    if (!review.requires_confirmation || !review.review_token) throw new Error('Could not confirm which certificate to cancel.');
+    const assigned = review.assignments[0];
+    const company = assigned.supplier || row.supplier;
+    const source = row.plant ? labelPlant(row.plant) + ' / SN ' + (row.destruction_source?.case_id || row.sn) : 'App only';
+    const approved = await confirmAction({
+      title:'Cancel ' + label + ' certificate ' + request.cod + '?',
+      message:company + ' (' + source + '). Only this certificate will be marked N/A. '
+        + 'Its PDF will be archived and its COD number and date cleared from the record. '
+        + 'COD ' + request.cod + ' stays reserved. Other certificates for this inward stay unchanged.'
+        + (stateOf(row) === 'completed' || row.recycling_completed_pending_hdd ? ' This was marked Completed. Copies already sent cannot be recalled.' : ''),
+      confirmLabel:'Cancel ' + label + ' and mark N/A', cancelLabel:'Keep certificate'});
+    if (!approved) return;
+    setBusy(true,'Archiving the PDF and updating the record...');
+    const result = await api(endpoint, {...request, confirmed:true, review_token:review.review_token});
+    if (!result.cancelled || !Array.isArray(result.state?.rows)) {
+      throw new Error('Cancellation could not be confirmed. Check the record again.');
+    }
+    setState(result.state);
+    toast(result.state.setup_warning || (label + ' certificate ' + request.cod + ' cancelled and marked N/A. PDF archived.'),
+      Boolean(result.state.refresh_pending));
+  } catch (error) { toast(error.message,true); }
+  finally { app.completionBusy = false; setBusy(false); summarize(); }
+}
+
 async function handleAction(button) {
   const row = app.state.rows[Number(button.dataset.index)];
   if (!row) return;
   const action = button.dataset.action;
+  if (action === 'cancel-certificate') return cancelCertificate(row);
   if (action === 'mark-na' || action === 'undo-na') {
     if (app.inwardStatusBusy) return;
     const mark = action === 'mark-na';
@@ -6053,11 +6106,11 @@ function historyFieldLabel(key, record) {
 }
 
 function activityState(state) {
-  return ({complete:'Generated',deleted:'Deleted mistaken entry',rolled_back:'Recovered after an error',prepared:'Creation started',published:'PDF saved; tracking pending',source_committed:'Tracking saved; completion pending'})[state] || String(state || 'Unknown state').replace(/_/g, ' ');
+  return ({complete:'Generated',cancelled:'Cancelled / N/A',deleted:'Deleted mistaken entry',rolled_back:'Recovered after an error',prepared:'Creation started',published:'PDF saved; tracking pending',source_committed:'Tracking saved; completion pending'})[state] || String(state || 'Unknown state').replace(/_/g, ' ');
 }
 
 function activityTime(record) {
-  const value = record.completed_at || record.started_at;
+  const value = record.cancelled_at || record.completed_at || record.started_at;
   const date = new Date(value);
   return dateTimeLabel(value);
 }
@@ -6098,6 +6151,13 @@ function showHistoryDetail(record) {
   const facts = element('dl', 'history-facts');
   for (const [label, value] of [['Company', record.after?.supplier || record.before?.supplier || 'Not recorded'], ['Plant', labelPlant(record.plant)], ['Source', record.source_kind === 'manual' ? 'Local certificate register' : 'Excel'], ['Operator', record.operator || 'Not recorded'], ['PDF file', String(record.pdf_path || '').split(/[\\/]/).pop() || 'Not recorded'], ['Accepted warning reason', record.override_reason || 'No reason recorded']]) {
     const fact = element('div'); fact.append(element('dt', '', label), element('dd', '', value)); facts.append(fact);
+  }
+  if (record.cancelled_at) {
+    for (const [label,value] of [['Cancelled by',record.cancelled_operator], ['Issued', dateTimeLabel(record.completed_at)],
+      ['Archived PDF',record.cancelled_archive]]) {
+      if (!value) continue;
+      const fact = element('div'); fact.append(element('dt','',label),element('dd','',value)); facts.append(fact);
+    }
   }
   if (record.voided_certificate) {
     for (const [label, value] of [['Previous COD', record.voided_certificate.cod || 'Not recorded'],
@@ -6521,7 +6581,7 @@ function wire() {
     invalidatePreview();
     schedulePreview();
   });
-  for (const field of ['transporter_details', 'docket_vehicle_no']) wireTransportSuggestions(field);
+  for (const field of ['transporter_details', 'docket_vehicle_no', 'supplier', 'weight_slip_scale']) wireFieldSuggestions(field);
   $('#details-form').addEventListener('input', event => {
     if (event.target.id === 'primary-certificate-needed') return;
     if (event.target.name === 'certificate_type' && switchesLinkedCertificate(event.target.value)) return;

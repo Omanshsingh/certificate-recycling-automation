@@ -1128,6 +1128,8 @@ th:nth-child(6), td:nth-child(6) { width:34%; }
 .queue-actions .primary-row-action { background:var(--green); color:#fff; border-color:var(--green); }
 .queue-actions .primary-row-action:hover { background:var(--green-dark); color:#fff; }
 .queue-actions .remove-inward-action { margin:0; background:#fff7f6; border-color:#ead3d0; color:#a1332e; }
+.queue-actions .row-action[data-action="cancel-certificate"] { color:#94322c; }
+.queue-actions .row-action[data-action="cancel-certificate"]:hover { background:#fff0ee; border-color:#d9aaa3; }
 .queue-actions .remove-inward-action:hover { background:#fff0ee; border-color:#d9aaa3; }
 .quick-views { gap:6px 16px; border-bottom:1px solid var(--line); margin:0 20px; padding:12px 0 0; }
 .quick-views button { min-height:46px; padding:10px 4px; border:0; border-bottom:3px solid transparent; border-radius:0; background:transparent; font-size:15px; }

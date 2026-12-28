@@ -283,7 +283,7 @@
         <div class="editor-field-slot" id="new-client-source-slot"></div>
         <label class="field field-half"><span>SN <b id="case-required">*</b><small id="case-optional" hidden>Optional</small></span><input name="case_id" required maxlength="100" placeholder="e.g. 4018"><small id="case-id-hint"></small></label>
         </div></section>
-        <label class="field"><span>Company name <b class="client-intake-label" id="new-company-required">*</b></span><textarea name="supplier" rows="1" maxlength="500" autocomplete="organization" placeholder="Enter the company name"></textarea><small id="medical-company-hint" hidden>Filled from the Medical template.</small></label>
+        <div class="field transport-field"><label for="supplier"><span>Company name <b class="client-intake-label" id="new-company-required">*</b></span></label><textarea id="supplier" name="supplier" rows="1" maxlength="500" autocomplete="off" aria-autocomplete="list" aria-controls="supplier-suggestions" placeholder="Enter the company name"></textarea><ul id="supplier-suggestions" class="transport-suggestions" role="listbox" aria-label="Saved client names" hidden></ul><small id="medical-company-hint" hidden>Filled from the Medical template.</small></div>
         <label class="field field-half"><span>City / site <small class="client-intake-label">Optional</small></span><textarea name="location" rows="1" maxlength="500" placeholder="Enter the location"></textarea></label>
         <label class="field field-half"><span>Date material was received <small class="client-intake-label">Optional</small></span><input name="inward_date" type="text" data-date-input="true" inputmode="numeric" placeholder="DD/MM/YY"></label>
         <div id="edit-scope-field" hidden><input type="hidden" name="edit_scope" value="certificate_only"><small id="edit-scope-hint"></small></div>
@@ -320,7 +320,7 @@
             <textarea id="docket_vehicle_no" name="docket_vehicle_no" rows="1" maxlength="500" autocomplete="off" aria-autocomplete="list" aria-controls="docket_vehicle_no-suggestions"></textarea>
             <ul id="docket_vehicle_no-suggestions" class="transport-suggestions" role="listbox" aria-label="Saved docket or vehicle numbers" hidden></ul>
           </div>
-          <label class="field field-half"><span>Weight slip / scale weight</span><textarea name="weight_slip_scale" rows="1" maxlength="500"></textarea></label>
+          <div class="field field-half transport-field"><label for="weight_slip_scale">Weight slip / scale weight</label><textarea id="weight_slip_scale" name="weight_slip_scale" rows="1" maxlength="500" autocomplete="off" aria-autocomplete="list" aria-controls="weight_slip_scale-suggestions"></textarea><ul id="weight_slip_scale-suggestions" class="transport-suggestions" role="listbox" aria-label="Saved weight slip or scale values" hidden></ul></div>
         </div>
       </section>
       <p class="form-hint" id="edit-items-hint" hidden></p>

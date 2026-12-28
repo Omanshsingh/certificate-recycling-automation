@@ -13,7 +13,7 @@ WRITE_ACTIONS = frozenset({
     '/api/create', '/api/generate', '/api/manual/generate', '/api/complete',
     '/api/manual/complete', '/api/clients/add', '/api/clients/update',
     '/api/clients/followup', '/api/clients/resolve-issued-changes', '/api/clients/status',
-    '/api/certificates/link-external', '/api/certificates/save-upload',
+    '/api/certificates/cancel', '/api/certificates/link-external', '/api/certificates/save-upload',
     '/api/certificates/save-upload-details', '/api/clients/remove', '/api/entries/delete',
 })
 
