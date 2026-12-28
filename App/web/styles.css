@@ -1261,3 +1261,10 @@ th:nth-child(6), td:nth-child(6) { width:34%; }
   .quick-views { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:2px 12px; }
   .quick-views button { white-space:normal; text-align:left; justify-content:space-between; font-size:13px; padding:5px 1px; }
 }
+.details-error .excel-update-line { display: block; margin-top: 0.35rem; overflow-wrap: anywhere; }
+#cancellation-options { border: 1px solid #cddbd4; border-radius: 8px; padding: 12px 16px; margin: 0 26px 18px; min-width: 0; }
+#cancellation-options legend { color: #293c36; font-weight: 650; padding: 0 6px; }
+#cancellation-options label { display: flex; align-items: flex-start; gap: 10px; font-size: 15px; line-height: 1.45; padding: 7px 0; cursor: pointer; }
+#cancellation-options input { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: #255c47; }
+#cancel-effect { color: #654219; margin: 8px 0 0; line-height: 1.45; font-size: 14px; }
+#action-confirmation-modal .modal-footer > div { flex-wrap: wrap; }

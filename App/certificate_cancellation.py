@@ -1,7 +1,8 @@
-"""Cancel one app issuance, retaining its PDF, number and immutable receipts."""
+"""Cancel one issuance with explicit retention choices and crash recovery."""
 from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from io import BytesIO
+from itertools import product
 import getpass
 import json
 import os
@@ -43,10 +44,18 @@ from register_reader import load_workbook
 from workbook_metadata import write_details
 from workbook_store import WorkbookSession, _check_batch_merge, _set_cell, _sheet_member
 from workflow_support import load_settings, run_lock, save_json, workbook_slots, workbook_for_plant
-from workspace_review import require_revision, reviewed_operation
+from workspace_review import require_revision, reviewed_operation, review_token
 
 ENDPOINT = '/api/certificates/cancel'
 ISSUED = {'generated', 'generated_manual', 'completed'}
+DEFAULT_OPTIONS = {'release_unshared_cod': False, 'keep_pdf': True, 'keep_backup': True}
+
+
+def _options(body):
+    options = {k: body.get(k, v) for k, v in DEFAULT_OPTIONS.items()}
+    if any(type(value) is not bool for value in options.values()):
+        raise ValueError('Choose the COD and backup options again.')
+    return options
 
 
 def _selection(root, body):
@@ -242,7 +251,10 @@ def _resolve(root, path, journal, session=None):
         raise ValueError('Invalid cancellation PDF path.')
     wanted, other = (archive, original) if committed else (original, archive)
     digest = journal['pdf_sha256']
-    if file_digest(wanted) != digest:
+    # A crash may occur between the requested removal and the final journal write.
+    discard = committed and journal.get('keep_pdf') is False
+    discarded = discard and not archive.exists() and not original.exists()
+    if not discarded and file_digest(wanted) != digest:
         if wanted.exists() or file_digest(other) != digest:
             raise ValueError('The PDF changed during cancellation. Both locations have been preserved.')
         wanted.parent.mkdir(parents=True, exist_ok=True)
@@ -260,10 +272,24 @@ def _resolve(root, path, journal, session=None):
             )
         elif current != journal['register_after' if committed else 'register_before']:
             raise ValueError('The local register changed during cancellation. Its recovery copy was preserved.')
+    if discard and not discarded:
+        if file_digest(archive) != digest:
+            raise ValueError('The staged PDF changed. It was kept for review.')
+        archive.unlink()
+    if discard:
+        journal['archive'] = None
     journal.update(
         state='complete' if committed else 'rolled_back', completed_at=datetime.now(timezone.utc).isoformat()
     )
     save_json(path, journal)
+    if journal.get('keep_backup') is False and journal.get('register_before'):
+        # Only the snapshot created for this transaction can be discarded.
+        snapshot = path.parent / identifier / 'register-before.bin'
+        try:
+            if snapshot.resolve() == snapshot and file_digest(snapshot) == journal['register_before']:
+                snapshot.unlink()
+        except OSError:
+            pass  # Cleanup must never make a completed cancellation look unsuccessful.
     return committed
 
 
@@ -279,7 +305,7 @@ def recover_cancellations(root):
     return messages
 
 
-def _commit(root, choice, revision):
+def _commit(root, choice, revision, options):
     register = read_register(root)
     records = register['records']
     local = choice['source_kind'] == 'manual'
@@ -347,7 +373,8 @@ def _commit(root, choice, revision):
         archive.parent.mkdir(parents=True, exist_ok=False)
         journal = dict(
             choice,
-            version=1,
+            **options,
+            version=2,
             id=identifier,
             state='prepared',
             operator=getpass.getuser(),
@@ -370,21 +397,23 @@ def _commit(root, choice, revision):
             if local:
                 if file_digest(register_path(root)) != journal['register_before']:
                     raise ValueError('The local certificate register changed during cancellation.')
-                write_register(root, register)
+                write_register(root, register, keep_backup=options['keep_backup'])
                 if file_digest(register_path(root)) != journal['register_after']:
                     raise ValueError('The updated local register could not be verified.')
             if session:
-                session._persist(updated, exact=True)
+                session._persist(updated, exact=True, keep_backup=options['keep_backup'])
         except Exception:
             if not _resolve(root, path, journal, session):
                 raise
         else:
             _resolve(root, path, journal, session)
-        return {'cancelled': True, 'cod': cod, 'status': 'N/A'}
+        return {'cancelled': True, 'cod': cod, 'status': 'N/A', **options}
 
 
 def cancel_certificate(root, body):
     root = Path(root).resolve()
+
+    options = _options(body)
 
     def review_or_save(request):
         if request['review_only']:
@@ -395,6 +424,16 @@ def cancel_certificate(root, body):
             choice = _selection(root, request)
             if request['reviewed_assignments'] != [choice]:
                 raise ValueError('The selected certificate changed. Review it again.')
-            return _commit(root, choice, request['expected_revision'])
+            return _commit(root, choice, request['expected_revision'], options)
 
-    return reviewed_operation(root, ENDPOINT, body, review_or_save)
+    result = reviewed_operation(root, ENDPOINT, body, review_or_save)
+    if result.get('requires_confirmation') and not body.get('confirmed'):
+        # Bind each possible choice to the exact reviewed receipt and revision.
+        # This lets the operator choose in one dialog without a second review.
+        tokens = {}
+        for flags in product((False, True), repeat=len(DEFAULT_OPTIONS)):
+            variant = dict(body, **dict(zip(DEFAULT_OPTIONS, flags)))
+            key = ''.join('1' if flag else '0' for flag in flags)
+            tokens[key] = review_token(ENDPOINT, variant, result['workspace_revision'], [], result['assignments'])
+        result['option_tokens'] = tokens
+    return result

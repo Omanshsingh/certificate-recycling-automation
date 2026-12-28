@@ -71,6 +71,17 @@ class BackupServiceTests(unittest.TestCase):
     def restore(self, item):
         return backup.restore_backup(self.root, item["backup_id"], confirmed=True)
 
+    def test_restore_without_inventory_recreates_ledger_at_correct_path(self):
+        ledger = self.root / "Data/Certificate Inventory.json"
+        ledger.unlink()
+        before = {p: p.read_bytes() for p in self.books}
+        saved = self.create()
+        self.assertFalse(any(e.get("relative_path") == "Data/Certificate Inventory.json"
+                             for e in self.manifest(saved)["files"]))
+        self.restore(saved)
+        self.assertIn("entries", json.loads(ledger.read_bytes()))
+        self.assertEqual(before, {p: p.read_bytes() for p in self.books})
+
     def test_backup_restores_after_a_completed_deletion_undo(self):
         identifier = 'a' * 32
         data = json.dumps({'id': identifier, 'version': 1, 'state': 'undone'}).encode()

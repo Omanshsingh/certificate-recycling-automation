@@ -31,11 +31,16 @@ unissued app-only certificate, **Undo N/A** restores its previous status.
 If you issued a certificate by mistake, choose **Companies > Cancel certificate**
 on its row. Check the type, client and COD before confirming. The app verifies
 the original PDF and issue history, marks just that certificate **N/A**, clears
-its COD and date, and moves the PDF to `Data/Archive/Cancelled Certificates`.
-The other certificate keeps its number, date, PDF and status. Excel's shared
+its COD and date, and leaves the other certificate intact. Excel's shared
 status reflects the remaining work. Copies already sent cannot be recalled.
-The cancelled number stays reserved. **Undo N/A** lets you issue a new
-certificate with a new number.
+
+The same confirmation lets you choose whether to archive the PDF and keep a
+register backup. Both are on by default. Clearing them skips those new copies.
+Temporary recovery data protects an interrupted write. Existing backups and
+issue history are unchanged. For a certificate that was never shared, tick
+**I never shared this certificate** to release its COD. Otherwise the number
+stays reserved. The normal numbering range and duplicate checks still apply.
+Use **Undo N/A** to return the inward to review.
 
 The app marks Recycling N/A for these exact client names after normalizing
 case and punctuation: Bluestar, Flextronics (Logitech), Jacobs, Mac Station,

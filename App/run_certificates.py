@@ -41,7 +41,7 @@ from certificate_inventory import (scan_inventory, cod_conflicts, verify_publica
                                    unresolved_cod_entries, cod_recovery_message)
 from issuance_safety import (IssuanceTransaction, recover_issuances, latest_issuance,
                              audit_records, connected_records, workbook_receipt_conflict,
-                             LOOKUP_RECEIPT, current_pdf_is_healthy, digest_bytes)
+                             LOOKUP_RECEIPT, current_pdf_is_healthy, digest_bytes, file_digest)
 
 
 def _safe_cod_name(value: str) -> str:
@@ -234,8 +234,18 @@ def _reserved_sequences(batches, settings, output_folder, *, inventory=None, leg
     for entry in inventory['entries']:
         for value in entry['cods']:
             reserve(value)
-    for entry in audit_records(root):
-        if entry.get('state') in {'complete', 'source_committed', 'deleted', 'cancelled'}:
+    released_archives = {}
+    history = audit_records(root)
+    released_hashes = {(r.get('cancelled_by'), r.get('pdf_sha256')) for r in history
+                       if r.get('state') == 'cancelled' and r.get('cod_released') and r.get('pdf_sha256')}
+    for entry in history:
+        if entry.get('state') == 'cancelled' and entry.get('cod_released'):
+            if entry.get('cancelled_archive'):
+                released_archives[entry['cancelled_archive']] = entry['pdf_sha256']
+            for old in entry.get('previous_pdfs', []):
+                if old.get('archive') and (entry['cancelled_by'], old.get('sha256')) in released_hashes:
+                    released_archives[old['archive']] = old['sha256']
+        elif entry.get('state') in {'complete', 'source_committed', 'deleted', 'cancelled'}:
             reserve(entry.get('cod'))
     for path in (root / 'Data' / 'Entry Deletions').glob('*.json'):
         deletion = json.loads(path.read_text(encoding='utf-8'))
@@ -252,6 +262,9 @@ def _reserved_sequences(batches, settings, output_folder, *, inventory=None, leg
     for directory in (root / 'Output' / 'Certificates', root / 'Data' / 'Archive'):
         for pdf in directory.rglob('*.pdf'):
             if pdf.name.startswith('.') or pdf.is_relative_to(root / 'Data' / 'Archive' / 'Uncommitted Certificates'):
+                continue
+            released = released_archives.get(pdf.relative_to(root).as_posix())
+            if released and file_digest(pdf) == released:
                 continue
             name = re.sub(r'^[a-f0-9]{32}_', '', pdf.name, flags=re.I)
             reserve(filename_cod(name))
@@ -289,6 +302,15 @@ def starting_cod_sequence(value):
     return int(raw)
 
 
+def _released_numbers(root, settings):
+    if not (root / 'Data' / 'Certificate Cancellations').is_dir():
+        return set()
+    floor = int(settings.get('certificate_number_start', 1))
+    return {number for row in audit_records(root)
+            if row.get('state') == 'cancelled' and row.get('cod_released')
+            and (number := _series_sequence(row.get('cod'), settings)) >= floor}
+
+
 def numbering_plan(batches, settings, output_folder, *, inventory=None, starting_cod=None, reserved=None):
     """Start at an explicit floor, or continue after the last used number."""
     folder = Path(output_folder)
@@ -300,7 +322,12 @@ def numbering_plan(batches, settings, output_folder, *, inventory=None, starting
     default_start = max(int(settings.get('certificate_number_start', 1)), highest + 1)
     start = starting_cod_sequence(starting_cod) if starting_cod is not None else configured or default_start
     sequence = _first_free_sequence(start, reserved)
-    return {'needs_start': not highest and configured is None, 'next_cod': certificate_number(sequence, settings),
+    # With no configured starting point only fill explicitly released gaps.
+    released = (_released_numbers(folder.parent, settings) - reserved
+                if starting_cod is None and configured is None else set())
+    if released:
+        sequence = min(released)
+    return {'needs_start': not highest and configured is None and not released, 'next_cod': certificate_number(sequence, settings),
             'prefix': settings.get('certificate_number_prefix', ''),
             'width': int(settings.get('certificate_number_width', 4)), 'sequence': sequence}
 
@@ -729,6 +756,15 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                 plan = numbering_plan(numbering_batches, settings, output_folder,
                                       starting_cod=start_sequence, reserved=reserved)
                 next_sequence = plan['sequence']
+                free_releases = (_released_numbers(root, settings) - reserved
+                                 if start_sequence is None and settings.get('next_cod') is None else set())
+
+                def advance_number(current):
+                    if free_releases:
+                        available = free_releases - reserved
+                        return min(available) if available else max(reserved, default=0) + 1
+                    return _first_free_sequence(current, reserved)
+
                 report.numbering = {key: value for key, value in plan.items() if key != 'sequence'}
                 publication_files = {}
                 ready_count = 0
@@ -979,7 +1015,7 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                             report.rows[-1]['proposed_cod'] = cod
                             if sequence := _series_sequence(cod, settings):
                                 reserved.add(sequence)
-                            next_sequence = _first_free_sequence(next_sequence, reserved)
+                            next_sequence = advance_number(next_sequence)
                             continue
 
                         temporary = root / "Data" / "Previews" / f".{safe_cod}.{uuid.uuid4().hex}.tmp.pdf"
@@ -1102,7 +1138,7 @@ def run(workbook_paths, root, *, as_of=None, progress=print, check_only=False,
                                 report.pending_recovery = ('The certificate list could not be updated after saving. '
                                                            f'Refresh before retrying the rest of the batch. {operation_error_message(exc)}')
                                 break
-                        next_sequence = _first_free_sequence(next_sequence, reserved)
+                        next_sequence = advance_number(next_sequence)
                         if progress:
                             progress(f"{batch['source_id']} SN {batch['case_id']}: saved {destination.name}")
                     except Exception as exc:

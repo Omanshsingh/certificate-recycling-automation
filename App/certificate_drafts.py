@@ -46,10 +46,10 @@ def read_register(root):
     return normalize_records(project_manual_sources(root, data))
 
 
-def write_register(root, data):
+def write_register(root, data, *, keep_backup=True):
     normalize_records(data)
     path = register_path(root)
-    if path.exists():
+    if keep_backup and path.exists():
         backups = Path(root) / "Data" / "Custom Register Backups"
         backups.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, backups / f"Custom Certificates_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}.json")

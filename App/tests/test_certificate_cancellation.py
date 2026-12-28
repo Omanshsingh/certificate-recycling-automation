@@ -96,6 +96,148 @@ class CancellationTests(unittest.TestCase):
     def batch(self):
         return read_batches(self.paths[0])[0]
 
+    def custom_review(self, choice, *, release=True, keep_pdf=False, keep_backup=False):
+        body = dict(choice, expected_revision=workspace_revision(self.root))
+        review = cancel_certificate(self.root, body)
+        key = ''.join(str(int(value)) for value in [release, keep_pdf, keep_backup])
+        return dict(body, confirmed=True, review_token=review['option_tokens'][key],
+                    release_unshared_cod=release, keep_pdf=keep_pdf, keep_backup=keep_backup)
+
+    def test_accidental_certificate_can_release_cod_without_extra_copies(self):
+        recycling = self.issue()
+        reviewed = self.custom_review(recycling)
+        original = audit_records(self.root)[-1]
+        backups = set((self.root / 'Data' / 'Workbook Backups').glob('*.xlsx'))
+        result = cancel_certificate(self.root, reviewed)
+        self.assertTrue(result['cancelled'])
+        self.assertFalse((self.root / original['pdf_path']).exists())
+        self.assertFalse(list((self.root / 'Data/Archive/Cancelled Certificates').rglob('*.pdf')))
+        self.assertEqual(backups, set((self.root / 'Data' / 'Workbook Backups').glob('*.xlsx')))
+        event = audit_records(self.root)[-1]
+        self.assertTrue(event['cod_released'])
+        self.assertIsNone(event['cancelled_archive'])
+        self.assertNotIn(int(recycling['cod']), _reserved_sequences([], load_settings(self.root), self.root/'Certificates'))
+        web_app.refresh(force=True)
+        web_app.update_inward_status(dict(recycling, action='undo_na', expected_revision=workspace_revision(self.root)))
+        self.assertEqual(self.issue()['cod'], recycling['cod'])
+        self.assertIn(int(recycling['cod']), _reserved_sequences([], load_settings(self.root), self.root/'Certificates'))
+
+    def test_release_with_archive_keeps_hdd_and_ignores_only_verified_cancelled_pdf(self):
+        recycling, hdd = self.issue(), self.issue(True)
+        cancel_certificate(self.root, self.custom_review(recycling, keep_pdf=True))
+        self.assertEqual(self.batch()['hdd_cod_no'], hdd['cod'])
+        archived = next(r for r in audit_records(self.root) if r.get('cancelled_archive'))
+        path = self.root / archived['cancelled_archive']
+        self.assertTrue(path.is_file())
+        def reserved():
+            return _reserved_sequences([], load_settings(self.root), self.root/'Certificates')
+        self.assertNotIn(int(recycling['cod']), reserved())
+        self.assertIn(int(hdd['cod']), reserved())
+        shutil.copyfile(path, self.root / archived['pdf_path'])
+        self.assertIn(int(recycling['cod']), reserved())
+
+    def test_no_archive_still_reserves_cod_and_survives_backup_restore(self):
+        from backup_service import create_backup, restore_backup
+        recycling, hdd = self.issue(), self.issue(True)
+        backup_dir = self.root / 'Data' / 'Custom Register Backups'
+        previous = set(backup_dir.glob('*.json'))
+        cancel_certificate(self.root, self.custom_review(hdd, release=False))
+        self.assertEqual(set(backup_dir.glob('*.json')), previous)
+        self.assertFalse(list((self.root / 'Data/Certificate Cancellations').rglob('register-before.bin')))
+        backup = create_backup(self.root)
+        restore_backup(self.root, backup['backup_id'], confirmed=True)
+        self.assertEqual(self.batch()['cod_no'], recycling['cod'])
+        self.assertFalse(self.batch()['hdd_cod_no'])
+        self.assertIn(int(hdd['cod']), _reserved_sequences([], load_settings(self.root), self.root/'Certificates'))
+        self.assertTrue(any(r.get('cancellation_event') for r in audit_records(self.root)))
+
+    def test_released_hdd_is_reusable_without_affecting_recycling(self):
+        recycling, hdd = self.issue(), self.issue(True)
+        cancel_certificate(self.root, self.custom_review(hdd))
+        self.assertEqual(self.batch()['cod_no'], recycling['cod'])
+        self.assertFalse(self.batch()['hdd_cod_no'])
+        self.assertNotIn(int(hdd['cod']), _reserved_sequences([], load_settings(self.root), self.root/'Certificates'))
+        self.assertTrue((self.root / latest_issuance(self.root,'workbook','plant1','CLIENT1')['pdf_path']).exists())
+
+    def test_interrupted_no_archive_cancellation_finishes_after_file_removal(self):
+        from workflow_support import save_json
+        recycling = self.issue()
+        request = self.custom_review(recycling)
+        def interrupted(path, data):
+            if data.get('state') == 'complete':
+                raise KeyboardInterrupt()
+            save_json(path, data)
+        with patch('certificate_cancellation.save_json', side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            cancel_certificate(self.root, request)
+        with run_lock(self.root):
+            self.assertTrue(recover_issuances(self.root))
+            self.assertFalse(recover_issuances(self.root))
+        self.assertEqual(self.batch()['excel_status'], 'N/A')
+        self.assertFalse(list((self.root / 'Data/Archive/Cancelled Certificates').rglob('*.pdf')))
+        self.assertTrue(audit_records(self.root)[-1]['cod_released'])
+
+    def test_http_cancel_accepts_one_review_and_returns_fresh_status_and_number(self):
+        from contextlib import closing
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        import threading
+        import json
+        recycling = self.issue()
+        body = dict(recycling, expected_revision=workspace_revision(self.root))
+        with ThreadingHTTPServer(('127.0.0.1', 0), web_app.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
+            thread.start()
+            def send(payload):
+                with closing(HTTPConnection('127.0.0.1', server.server_port, timeout=30)) as connection:
+                    connection.request('POST', '/api/certificates/cancel', json.dumps(payload),
+                                       {'Content-Type':'application/json'})
+                    response = connection.getresponse()
+                    data = json.loads(response.read())
+                    self.assertEqual(response.status, 200, data.get('error'))
+                    return data
+            try:
+                review = send(body)
+                self.assertEqual(len(review['option_tokens']), 8)
+                result = send(dict(body, confirmed=True, review_token=review['option_tokens']['100'],
+                                   keep_pdf=False, keep_backup=False, release_unshared_cod=True))
+                self.assertTrue(result['cancelled'])
+                self.assertTrue(result['state']['scan_complete'])
+                row = next(row for row in result['state']['rows'] if row.get('sn') == 'CLIENT1')
+                self.assertEqual(row['certificate_status'], 'na')
+                self.assertEqual(result['state']['numbering']['next_cod'], recycling['cod'])
+                self.assertFalse(row.get('certificate_no'))
+            finally:
+                server.shutdown()
+                thread.join(3)
+
+    def test_released_number_survives_restore_of_the_same_cancelled_state(self):
+        from backup_service import create_backup, restore_backup
+        recycling = self.issue()
+        cancel_certificate(self.root, self.custom_review(recycling))
+        scan_inventory(self.root, persist=True)
+        backup = create_backup(self.root)
+        restore_backup(self.root, backup['backup_id'], confirmed=True)
+        self.assertNotIn(int(recycling['cod']), _reserved_sequences([], load_settings(self.root), self.root/'Certificates'))
+
+    def test_choice_tampering_and_invalid_flags_do_not_cancel(self):
+        recycling = self.issue()
+        request = self.custom_review(recycling, release=False)
+        self.assertTrue(cancel_certificate(self.root, dict(request, release_unshared_cod=True))['requires_confirmation'])
+        with self.assertRaises(ValueError):
+            cancel_certificate(self.root, dict(request, keep_pdf='false'))
+        self.assertEqual(self.batch()['cod_no'], recycling['cod'])
+
+    def test_no_backup_still_rolls_back_if_excel_write_fails(self):
+        self.issue()
+        hdd = self.issue(True)
+        before = read_register(self.root)
+        request = self.custom_review(hdd)
+        with patch.object(WorkbookSession, '_persist', side_effect=OSError), self.assertRaises(OSError):
+            cancel_certificate(self.root, request)
+        self.assertEqual(read_register(self.root), before)
+        self.assertEqual(self.batch()['hdd_cod_no'], hdd['cod'])
+        self.assertTrue((self.root / audit_records(self.root)[-1]['pdf_path']).is_file())
+
     def test_cancel_hdd_preserves_completed_recycling_then_cancel_recycling(self):
         recycling, hdd = self.issue(), self.issue(True)
         web_app.refresh(force=True)

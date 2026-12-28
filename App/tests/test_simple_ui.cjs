@@ -5011,3 +5011,145 @@ test('Client suggestions include archived names from connected registers', () =>
   input.dispatch('focus');
   assert.deepEqual(list.children.map(option => option.textContent), ['Archived Example', 'Current Example']);
 });
+
+test('A preview retries after an unrelated file change despite report field ordering and empty flags', async () => {
+  const source = {...linkedBase, certificate_status:'alert', cod_no:'', column_mapping:{sn:{column:'A',heading:'SN'},supplier:{column:'C'}},
+    certificate_fields:{model:'Scanner', serial:'001'}};
+  const updated = {...source, column_mapping:{supplier:{column:'C'},sn:{heading:'SN',column:'A'}},
+    certificate_fields:{serial:'001',model:'Scanner'}, pdf_missing:false, issuance_blocked:false, has_issued_certificate:false};
+  const h = harness({fetch:async (url,options) => {
+    if (url==='/api/check') return {ok:true,json:async()=>({workspace_revision:'r2',state:{rows:[updated],scan_complete:true}})};
+    if (JSON.parse(options.body).expected_revision==='revision-1') return {ok:false,status:400,json:async()=>({error:'The files changed since you opened these details.'})};
+    return {ok:true,json:async()=>({preview_url:'/previews/new.pdf'})};
+  }});
+  const form=editing(h);
+  Object.assign(h.ui.app.editor,{sourceRow:source,linkedRequestSnapshot:'null',existing:true});
+  form.values.reference='00123';
+  const response=await h.ui.api('/api/preview',h.ui.detailsBody(form));
+  assert.equal(response.preview_url,'/previews/new.pdf');
+  assert.deepEqual(h.requests.map(r=>r.endpoint),['/api/preview','/api/check','/api/preview']);
+  assert.equal(h.requests[2].payload.details.reference,'00123');
+  assert.equal(h.requests[2].payload.expected_revision,'r2');
+});
+
+test('A changed Excel comment can be taken into the open draft only when untouched and the inward still matches', () => {
+  const before={...linkedBase,file:'P1.xlsx',sheet:'Plant 1',reference:'00123',comments:'Old',cod_no:'',certificate_status:'alert'};
+  for (const kind of ['safe','overlap','new material','other workbook','partial','other reference','after offer']) {
+    const h=harness(), form=editing(h);
+    const current={...before,comments:'Updated'};
+    if (kind==='new material') current.items=[{item:'Other',weight:20}];
+    if (kind==='other workbook') current.file='Other.xlsx';
+    if (kind==='other reference') current.reference='123';
+    Object.assign(h.ui.app.editor,{sourceRow:before,linkedRequestSnapshot:'null',firstGeneration:true,existing:true,excelBaseline:{details:{...before}}});
+    form.values.comments=kind==='overlap'?'My note':'Old';
+    form.values.form6='000456';
+    h.ui.app.workspaceRevision='r2';
+    h.ui.app.state={workspace_revision:'r2',scan_complete:kind!=='partial',rows:[current]};
+    vm.runInContext('showDetailsError(inwardConflictMessage(app.editor))',h.context);
+    const node=h.controls.get('#details-error');
+    const button=all(node,n=>n.tag==='button' && /Use these Excel changes/.test(n.textContent))[0];
+    if (kind==='safe'||kind==='after offer') {
+      assert.ok(button);
+      assert.match(text(node),/Comments from Old to Updated/);
+      if (kind==='after offer') form.values.comments='Typing';
+      button.dispatch('click');
+      assert.equal(form.values.comments,kind==='safe'?'Updated':'Typing');
+      assert.equal(h.ui.app.editor.workspaceRevision,kind==='safe'?'r2':'revision-1');
+      assert.equal(form.values.form6,'000456');
+      assert.equal(h.requests.length,0);
+    } else {
+      assert.equal(button,undefined);
+      assert.equal(h.ui.app.editor.workspaceRevision,'revision-1');
+    }
+  }
+});
+
+test('A stale cancellation repeats only the review for the same PDF and never replays a confirmed cancellation',async()=>{
+  for (const mode of ['unchanged','replaced','confirmed stale']) {
+    const row={...linkedBase,certificate_no:'0301',pdf_filename:'0301_Acme.pdf'};
+    const fresh=mode==='replaced'?{...row,certificate_no:'0302'}:row;
+    const h=harness({fetch:async(url,options)=>{
+      const body=JSON.parse(options.body);
+      if (url==='/api/check') return {ok:true,json:async()=>({workspace_revision:'r2',state:{rows:[fresh],scan_complete:true}})};
+      if ((mode==='confirmed stale'&&body.confirmed) || (mode!=='confirmed stale'&&body.expected_revision==='r1'))
+        return {ok:false,status:400,json:async()=>({error:'The files changed since you opened these details.'})};
+      return {ok:true,json:async()=>body.confirmed?{cancelled:true,state:{rows:[]}}:
+        {requires_confirmation:true,assignments:[{supplier:'Acme'}],review_token:'new-review'}};
+    }});
+    h.ui.wire();
+    h.ui.app.workspaceRevision='r1';
+    h.ui.app.state.rows=[row];
+    const pending=h.ui.handleAction({dataset:{action:'cancel-certificate',index:0}});
+    await settleSwitch();
+    assert.equal(Boolean(h.controls.get('#action-confirmation-modal').open),mode!=='replaced');
+    assert.equal(h.requests.filter(r=>r.payload.confirmed).length,0);
+    if (mode!=='replaced') h.controls.get('#confirm-action').dispatch('click');
+    await pending;
+    const writes=h.requests.filter(r=>r.payload.confirmed);
+    assert.equal(writes.length,mode==='replaced'?0:1);
+    if (mode==='unchanged') assert.equal(writes[0].payload.expected_revision,'r2');
+  }
+});
+
+test('A legacy dashboard reports the upgrade step and never retries an unknown action',async()=>{
+  const h=harness({fetch:async()=>({ok:false,status:404,json:async()=>({error:'Unknown action.'})})});
+  await assert.rejects(h.ui.api('/api/certificates/cancel',{}),/Prepare Certificates.bat/);
+  assert.equal(h.requests.length,1);
+});
+
+test('Cancellation choices are independent, use one confirmation and reset for the next record',async()=>{
+  const row={...linkedBase,certificate_no:'0301',pdf_filename:'0301_Acme.pdf'};
+  const h=harness({fetch:async(url,options)=>{
+    const body=JSON.parse(options.body);
+    return {ok:true,json:async()=>body.confirmed?{cancelled:true,state:{rows:[row]},...body}:
+      {requires_confirmation:true,assignments:[{supplier:'Acme'}],review_token:'default',
+       option_tokens:{'100':'release-no-copies','011':'keep'}}};
+  }});
+  h.ui.wire();
+  h.ui.app.workspaceRevision='r1';
+  h.ui.app.state.rows=[row];
+  for (const change of [true,false]) {
+    const pending=h.ui.handleAction({dataset:{action:'cancel-certificate',index:0}});
+    await settleSwitch();
+    assert.equal(h.controls.get('#cancellation-options').hidden,false);
+    assert.equal(h.controls.get('#cancel-release-cod').checked,false);
+    assert.equal(h.controls.get('#cancel-keep-pdf').checked,true);
+    assert.equal(h.controls.get('#cancel-keep-backup').checked,true);
+    if(change) {
+      h.controls.get('#cancel-release-cod').checked=true;
+      h.controls.get('#cancel-keep-pdf').checked=false;
+      h.controls.get('#cancel-keep-backup').checked=false;
+      h.controls.get('#cancel-release-cod').onchange();
+      assert.match(h.controls.get('#cancel-effect').textContent,/without an archive/);
+    }
+    h.controls.get('#confirm-action').dispatch('click');
+    await pending;
+    const sent=h.requests.at(-1).payload;
+    assert.equal(sent.review_token,change?'release-no-copies':'keep');
+    assert.equal(sent.release_unshared_cod,change);
+    assert.equal(sent.keep_pdf,!change);
+    assert.equal(sent.keep_backup,!change);
+  }
+  assert.equal(h.requests.length,4);
+  const other=h.ui.confirmAction({title:'Another action',message:'Test',confirmLabel:'OK'});
+  assert.equal(h.controls.get('#cancellation-options').hidden,true);
+  h.ui.settleActionConfirmation(false);
+  await other;
+});
+
+test('The next successful heartbeat recovers a disconnected editor without repeating a cancellation',async()=>{
+  const h=harness({fetch:async url=>{
+    if (url==='/api/certificates/cancel') throw new Error('Lost response');
+    if (url==='/api/dashboard-presence') return {ok:true,json:async()=>({changed:false})};
+    return {ok:true,json:async()=>({workspace_revision:'new',state:{scan_complete:true,rows:[]}})};
+  }});
+  const form=editing(h);
+  form.values.reference='unsaved reference';
+  await assert.rejects(h.ui.api('/api/certificates/cancel',{confirmed:true}));
+  await h.ui.pollReminderReview();
+  assert.equal(h.controls.get('#offline-screen').hidden,true);
+  assert.equal(form.values.reference,'unsaved reference');
+  assert.equal(h.ui.app.editor.workspaceRevision,'revision-1');
+  await h.ui.pollReminderReview();
+  assert.deepEqual(h.requests.map(r=>r.endpoint),['/api/certificates/cancel','/api/dashboard-presence','/api/check','/api/dashboard-presence']);
+});

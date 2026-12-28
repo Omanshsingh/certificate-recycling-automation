@@ -693,6 +693,8 @@ def _validate_staged(root, manifest, stage):
                 raise BackupError('Finish the interrupted certificate cancellation before restoring.')
             if cancellation['state'] == 'complete':
                 archive = cancellation.get('archive')
+                if cancellation.get('version') == 2 and cancellation.get('keep_pdf') is False and archive is None:
+                    continue
                 if (not isinstance(archive, str) or not archive.startswith(f'Data/Archive/Cancelled Certificates/{identifier}/')
                         or archive not in entries or entries[archive][1]['sha256'] != cancellation.get('pdf_sha256')):
                     raise BackupError('The cancelled certificate archive is missing or has changed.')
@@ -834,6 +836,22 @@ def _merge_reservations(root, manifest, stage, targets, recovery):
         if deletion.get('state') == 'complete':
             codes.update(deletion.get('cods', []))
     references = {v for e in observed["entries"] for v in e["references"]}
+    # Preserve an intentional release only when the verified backup and live
+    # workspace have the same completed cancellation. A later issue of that
+    # number has a different receipt ID and must still be reserved.
+    released = set()
+    for index, item in enumerate(manifest['files']):
+        event_path = item.get('relative_path') or ''
+        if not re.fullmatch(r'Data/Certificate Cancellations/[0-9a-f]{32}[.]json', event_path):
+            continue
+        current = _safe_path(root / event_path)
+        if not current.is_file() or current.read_bytes() != (stage / str(index)).read_bytes():
+            continue
+        event = json.loads(current.read_text(encoding='utf-8-sig'))
+        if (event.get('state') == 'complete' and event.get('version') == 2
+                and event.get('release_unshared_cod') is True):
+            released.update((key, identity(event.get('cod'))) for key in event.get('receipt_ids', []))
+    released_numbers = {number for _, number in released}
     # A committed receipt can outlive a missing PDF or an unfinished inventory update.
     history = _safe_path(root / "Data" / "Issuance History")
     for path in history.glob("*.json") if history.is_dir() else ():
@@ -842,6 +860,10 @@ def _merge_reservations(root, manifest, stage, targets, recovery):
         except (ValueError, UnicodeError) as exc:
             raise BackupError("Current issuance receipts need review before preserving COD reservations.") from exc
         if isinstance(receipt, dict) and isinstance(receipt.get("cod"), str) and receipt["cod"].strip():
+            number = identity(receipt["cod"])
+            if ((receipt.get('id'), number) in released
+                    or (receipt.get('state') == 'rolled_back' and number in released_numbers)):
+                continue
             codes.add(receipt["cod"])
     reserved = {identity(v) for e in entries for v in e["cods"]}
     new_codes = sorted(v for v in codes if identity(v) not in reserved)

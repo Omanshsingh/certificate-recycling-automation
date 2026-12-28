@@ -150,8 +150,10 @@ def _projected_records(root, stamp, links_json, deletion_stamp=(), cancellation_
         event = cancelled.get(row.get('id'))
         if event:
             row.update(state='cancelled', cancelled_by=event['id'], cancelled_at=event['completed_at'],
-                       cancelled_operator=event['operator'])
+                       cancelled_operator=event['operator'],
+                       cod_released=event.get('version') == 2 and event.get('release_unshared_cod') is True)
             if row['id'] == event['receipt_id']:
+                row['cancellation_event'] = True
                 row['cancelled_archive'] = event['archive']
     index = {(row.get('source_kind'), row.get('plant'),
               str(row.get('key')).strip().casefold() if row.get('source_kind') == 'workbook' else str(row.get('key'))): row
@@ -294,7 +296,7 @@ class IssuanceTransaction:
         # Also protect explicit CODs when the PDF inventory has been rebuilt.
         if (self.root / 'Data' / 'Certificate Cancellations').is_dir():
             from certificate_inventory import identity
-            if any(r.get('state') == 'cancelled' and identity(r.get('cod')) == identity(cod)
+            if any(r.get('state') == 'cancelled' and not r.get('cod_released') and identity(r.get('cod')) == identity(cod)
                    for r in audit_records(self.root)):
                 raise ValueError(f'COD {cod} was cancelled and is reserved. Choose a new number.')
         self.id = uuid.uuid4().hex

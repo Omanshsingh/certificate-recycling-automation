@@ -9,6 +9,7 @@ from io import BytesIO
 from functools import lru_cache
 from contextlib import closing
 import json
+import hashlib
 import argparse
 import copy
 import os
@@ -72,6 +73,22 @@ LINKED_STATUS_STAMPS = {}
 WORKSPACE_STATE_CACHE = None
 PREVIEW_CACHE = OrderedDict()
 DASHBOARD_REVIEW = DashboardReview()
+
+
+def dashboard_build(program):
+    """Identify the Python code loaded by this process, independently of Excel data."""
+    digest = hashlib.sha256()
+    for path in sorted(program.glob('*.py')):
+        digest.update(path.name.encode('utf-8'))
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+DASHBOARD_BUILD = dashboard_build(WEB_ROOT.parent)
+
+
+def installation_id(root):
+    return hashlib.sha256(os.path.normcase(str(root.resolve())).encode('utf-8')).hexdigest()
 
 
 def _added_time_key(plant, sn, source_path=''):
@@ -671,7 +688,7 @@ def recent_certificate_activity(slots):
     if workbook_only_mode(load_settings(ROOT), slots):
         active = {(r.get('plant'), r.get('record_id')) for r in _connected_hdd_rows(rows, manual_rows(ROOT))}
         connected = {f'plant{i}': path for i, path in enumerate(slots, 1) if path is not None}
-        history.extend(r for r in records if r.get('cancelled_archive') and r.get('source_kind') == 'manual'
+        history.extend(r for r in records if r.get('cancellation_event') and r.get('source_kind') == 'manual'
                        and (r.get('plant'), r.get('key')) in active and r.get('source_path')
                        and Path(r['source_path']).resolve() == connected.get(r.get('plant')))
 
@@ -683,7 +700,7 @@ def recent_certificate_activity(slots):
             return 0
 
     # A corrected certificate can have several issue receipts but only one cancellation.
-    return sorted((r for r in history if r.get('state') != 'cancelled' or r.get('cancelled_archive')),
+    return sorted((r for r in history if r.get('state') != 'cancelled' or r.get('cancellation_event')),
                   key=event_time)[-50:]
 
 
@@ -1105,7 +1122,7 @@ def rebuild_history_state():
         progress=None, report_sink=snapshot)
     save_json(RESULTS_PATH, snapshot)
     WORKBOOK_CHECK_STAMPS.pop(str(ROOT), None)
-    state = workspace_state(recheck_obsolete=False)
+    state = workspace_state(recheck_obsolete=False, inventory=snapshot.get('certificate_inventory'))
     if reusable_workbook_report(state) and workbook_check_stamp(paths) == before:
         WORKBOOK_CHECK_STAMPS[str(ROOT)] = before
     return state
@@ -2853,7 +2870,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == '/api/dashboard-review':
-            self.send_json({'application':'ecoreco-certificates', 'changed':False})
+            self.send_json({'application':'ecoreco-certificates', 'changed':False,
+                            'build':DASHBOARD_BUILD, 'installation':installation_id(ROOT)})
             return
         if path in self.ASSETS:
             self.send_asset(*self.ASSETS[path])
@@ -3642,6 +3660,44 @@ def reuse_dashboard(port):
         return False
 
 
+def retire_previous_dashboard(port, presence):
+    """Only replace an older process belonging to this installation on desktop launch."""
+    if not presence or presence.get('application') != 'ecoreco-certificates':
+        return False
+    if presence.get('build') == DASHBOARD_BUILD:
+        return False
+    if 'installation' in presence:
+        if presence['installation'] != installation_id(ROOT):
+            return False
+    else:
+        # The previous release reports its data directory only in /api/state.
+        with closing(HTTPConnection('127.0.0.1', port, timeout=8)) as probe:
+            probe.request('GET', '/api/state')
+            response = probe.getresponse()
+            if response.status != 200:
+                return False
+            state = json.loads(response.read())
+            folder = state.get('certificate_folder') if isinstance(state, dict) else None
+            if not isinstance(folder, str) or Path(folder).resolve() != (ROOT / 'Certificates').resolve():
+                return False
+    # The existing stop route serializes with writes and drains request workers.
+    # Never kill a process, replay a write or fall through to a second port.
+    with closing(HTTPConnection('127.0.0.1', port, timeout=55)) as control:
+        control.request('POST', '/api/stop', '{}', {'Content-Type':'application/json'})
+        reply = control.getresponse()
+        return reply.status == 200 and json.loads(reply.read()).get('ok') is True
+
+
+def bind_replacement(port):
+    for attempt in range(61):
+        try:
+            return ThreadingHTTPServer(('127.0.0.1', port), Handler)
+        except OSError:
+            if attempt == 60:
+                raise RuntimeError('The previous dashboard is still closing. Open Prepare Certificates again.')
+            time.sleep(.1)
+
+
 def main(attention=False, open_browser=True):
     global SERVER
     ensure_certificate_folders(ROOT)
@@ -3675,6 +3731,15 @@ def main(attention=False, open_browser=True):
                                          and isinstance(paths, list) and len(paths) == 2
                                          and all(isinstance(path, str) for path in paths))
             if is_existing_dashboard:
+                if not attention:
+                    try:
+                        replaced = retire_previous_dashboard(port, payload)
+                    except (OSError, ValueError, HTTPException):
+                        # An unverified or busy instance must never be forcibly closed.
+                        replaced = False
+                    if replaced:
+                        SERVER = bind_replacement(port)
+                        break
                 if attention and reuse_dashboard(port):
                     return
                 if open_browser:

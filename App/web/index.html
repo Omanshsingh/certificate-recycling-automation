@@ -427,6 +427,13 @@
 
   <dialog class="modal" id="action-confirmation-modal" aria-labelledby="action-confirmation-title" aria-describedby="action-confirmation-message">
     <div class="modal-header"><div><h2 id="action-confirmation-title">Confirm action</h2><p id="action-confirmation-message"></p></div><button type="button" class="icon-button" data-close="action-confirmation-modal" aria-label="Close confirmation">×</button></div>
+    <fieldset id="cancellation-options" hidden>
+      <legend>Cancellation options</legend>
+      <label><input type="checkbox" id="cancel-release-cod"><span>I never shared this certificate. Allow reuse of COD <strong id="cancel-cod-label"></strong>.</span></label>
+      <label><input type="checkbox" id="cancel-keep-pdf" checked><span>Keep the cancelled PDF in the archive</span></label>
+      <label id="cancel-backup-row"><input type="checkbox" id="cancel-keep-backup" checked><span>Keep a backup of the register before cancellation</span></label>
+      <p id="cancel-effect" aria-live="polite"></p>
+    </fieldset>
     <div class="modal-footer"><div><button type="button" class="button button-quiet" id="cancel-action" data-close="action-confirmation-modal" autofocus>Keep open</button><button type="button" class="button button-primary" id="confirm-action">Confirm</button></div></div>
   </dialog>
 

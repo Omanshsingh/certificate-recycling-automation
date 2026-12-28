@@ -403,6 +403,21 @@ def scan_inventory(root, persist=False, *, force=False, _new_owner=None, _verifi
                          linkable_external=not entry.get('managed_owner')
                          and (origin == 'external' or (not origin and path.parent == folder)))
             entries[relative.casefold()] = entry
+    # A released number belongs only to the exact cancelled PDF. A restored
+    # file, a separate copy or another COD previously at that path still counts.
+    for receipt in history:
+        if receipt.get('state') != 'cancelled' or not receipt.get('cod_released'):
+            continue
+        entry = entries.get(str(receipt.get('pdf_path', '')).replace(chr(92), '/').casefold())
+        if (not entry or entry.get('present') or not receipt.get('pdf_sha256')
+                or entry.get('sha256') != receipt['pdf_sha256']):
+            continue
+        released = identity(receipt['cod'])
+        for field in ('cods', 'certificate_cods', 'current_cods'):
+            if field in entry:
+                entry[field] = [v for v in entry[field] if identity(v) != released]
+        if identity((entry.get('managed_owner') or {}).get('cod')) == released:
+            entry.pop('managed_owner', None)
     if _new_owner is not None:
         relative, owner, external_upload, expected_sha = _new_owner
         entry = entries.get(relative.casefold())

@@ -2385,14 +2385,14 @@ class WorkbookSession:
         return stage_hdd_tracking(staged, previous['case_id'], previous['hdd_cod_no'],
                                   parse_date(previous['hdd_cod_date']), format_register=False)
 
-    def _persist(self, updated, *, exact=False):
+    def _persist(self, updated, *, exact=False, keep_backup=True):
         if not exact:
             from register_presentation import normalize_register_presentation
             updated = normalize_register_presentation(updated, wrap_only=True)
             updated = remove_issued_inward_protection(updated)
         if self.before_persist:
             self.before_persist(updated)
-        if not self.backup_path:
+        if keep_backup and not self.backup_path:
             self.backup_dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             backup_path = self.backup_dir / f"{self.path.stem}_{stamp}_{uuid.uuid4().hex[:8]}{self.path.suffix}"

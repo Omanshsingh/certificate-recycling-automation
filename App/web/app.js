@@ -889,6 +889,7 @@ function showDetailsError(message, {previewNotice = false} = {}) {
   node.textContent = noticeText(message);
   node.hidden = false;
   const form = $('#details-form');
+  if (/^The selected inward changed in Excel/.test(message)) offerExcelUpdates(node);
   const existingWorkbook = form.elements.namedItem('source_kind').value === 'workbook' && app.editor?.sourceSn != null;
   const plant = existingWorkbook ? app.editor.sourcePlant : form.elements.namedItem('plant').value;
   const sn = existingWorkbook ? app.editor.sourceSn : form.elements.namedItem('case_id').value;
@@ -995,15 +996,109 @@ function setBusy(on, title = 'Checking workbooks…', description = 'This usuall
   }
 }
 
+// Object insertion order differs between disk reports and freshly scanned rows.
+// Preserve array order and exact identifiers, including leading zeroes.
+function reviewJSON(value) {
+  return JSON.stringify(value, (_, item) => item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
+}
+
 function inwardReviewSnapshot(row) {
   if (!hasInward(row) || recordIdentityIssue(row)) return null;
-  return JSON.stringify({
+  return reviewJSON({
     inward: workbookRowPayload(row), file:row.file, sheet:row.sheet, columns:row.column_mapping,
-    weight:row.certificate_weight, status:stateOf(row), issued:row.has_issued_certificate,
-    last:row.last_certificate_details, changes:row.excel_change_preview, blocked:row.issuance_blocked,
-    hdd:row.hdd_cod_no, pdf:row.pdf_relative_path || row.pdf_filename, missing:row.pdf_missing,
-    uploaded:row.uploaded_pdf_sha256, external:row.external_pdf, dateQuality:row.inward_date_quality,
+    weight:row.certificate_weight ?? '', status:stateOf(row), issued:Boolean(row.has_issued_certificate),
+    last:row.last_certificate_details ?? null, changes:row.excel_change_preview ?? [], blocked:Boolean(row.issuance_blocked),
+    hdd:row.hdd_cod_no ?? '', pdf:row.pdf_relative_path || row.pdf_filename || '', missing:Boolean(row.pdf_missing),
+    uploaded:row.uploaded_pdf_sha256 ?? '', external:row.external_pdf ?? null, dateQuality:row.inward_date_quality,
+    certificate:row.certificate_no ?? '', certificateDate:row.certificate_date ?? '',
+    pendingHdd:Boolean(row.recycling_completed_pending_hdd),
   });
+}
+
+function linkedRequestMatches(editor) {
+  if (typeof editor.linkedRequestSnapshot !== 'string') return false;
+  try {
+    return reviewJSON(JSON.parse(editor.linkedRequestSnapshot)) === reviewJSON(editorDestructionRequest() || null);
+  } catch { return false; }
+}
+
+function inwardConflictMessage(editor) {
+  const retained = 'Your edits are still in this form.';
+  if (app.state.scan_complete !== true || app.state.refresh_pending)
+    return 'Excel could not be checked completely. ' + retained + ' Try Update preview when the check finishes.';
+  const current = editorInwardRow(), before = editor.sourceRow;
+  if (!current || !before || current.file !== before.file || current.sheet !== before.sheet)
+    return 'The original Excel inward could not be matched uniquely. ' + retained + ' Check the plant, workbook and SN.';
+  const changes = fieldDifferences(workbookRowPayload(before), workbookRowPayload(current));
+  const labels = changes.map(change => fieldLabels[change.key] || change.key.replace(/^certificate_fields[.]/, '').replaceAll('_', ' '));
+  if (stateOf(current) !== stateOf(before)) labels.push('Certificate status');
+  if (!linkedRequestMatches(editor) || (current.hdd_cod_no ?? '') !== (before.hdd_cod_no ?? '')) labels.push('HDD request');
+  if ((current.certificate_weight ?? '') !== (before.certificate_weight ?? '')) labels.push(fieldLabels.certificate_weight);
+  if (reviewJSON(current.column_mapping) !== reviewJSON(before.column_mapping)) labels.push('Excel columns');
+  const summary = [...new Set(labels)].join(', ') || 'Certificate or PDF details';
+  return 'The selected inward changed in Excel. ' + summary + '. ' + retained + ' Review the changes before saving.';
+}
+
+// A real change needs an explicit choice. Only bring in untouched text fields
+// on a still-identifiable pending inward. Never rebase an issued record or a
+// changed material list, certificate selection, or linked HDD request.
+function pendingExcelUpdates(editor) {
+  if (!editor?.firstGeneration || editor.issuedCertificate || editor.uploadRow || editor.noCertificate
+      || editor.template === 'destruction' || !editor.baseline?.details || !editor.excelBaseline
+      || !app.workspaceRevision || app.state.workspace_revision !== app.workspaceRevision
+      || app.state.scan_complete !== true || app.state.refresh_pending || !linkedRequestMatches(editor)) return null;
+  const before = editor.sourceRow, current = editorInwardRow();
+  if (!current || !before?.file || !before.sheet || !inwardReviewSnapshot(before)
+      || !['alert','ready','blank'].includes(stateOf(current)) || current.has_issued_certificate
+      || current.issuance_blocked || current.certificate_no || current.cod_no || current.pdf_filename
+      || !['reference','form6'].some(key => String(before[key] ?? '').trim() && before[key] === current[key])) return null;
+  const form = $('#details-form');
+  const updates = [];
+  const projected = {...before};
+  for (const key of ['form6','reference',...Object.keys(followupFields)]) {
+    const from = String(before[key] ?? ''), to = String(current[key] ?? '');
+    if (from === to) continue;
+    const input = form.elements.namedItem(key);
+    if (!input || input.disabled || editor.touched?.has(key) || input.value !== from
+        || (key === 'form6' && editor.template === 'siemens')) return null;
+    updates.push({key, from, to});
+    projected[key] = current[key];
+  }
+  if (!updates.length || inwardReviewSnapshot(projected) !== inwardReviewSnapshot(current)) return null;
+  return updates;
+}
+
+function offerExcelUpdates(node) {
+  const editor = app.editor, revision = app.workspaceRevision;
+  const changes = pendingExcelUpdates(editor);
+  if (!changes) return;
+  for (const {key, from, to} of changes) {
+    node.append(element('span', 'excel-update-line', fieldLabels[key] + ' from ' + (from || '(blank)') + ' to ' + (to || '(blank)')));
+  }
+  const button = element('button', 'button button-quiet', 'Use these Excel changes and keep my edits');
+  button.type = 'button';
+  button.addEventListener('click', () => {
+    if (editor !== app.editor || app.detailsBusy || app.generationBusy || app.previewLoading
+        || revision !== app.workspaceRevision || reviewJSON(changes) !== reviewJSON(pendingExcelUpdates(editor))) return;
+    const form = $('#details-form');
+    for (const {key, to} of changes) {
+      form.elements.namedItem(key).value = to;
+      editor.baseline.details[key] = to;
+    }
+    editor.sourceRow = editorInwardRow();
+    editor.excelBaseline = workbookRowPayload(editor.sourceRow);
+    editor.workspaceRevision = revision;
+    editor.identityIssue = '';
+    editor.issuanceBlocked = false;
+    invalidatePreview();
+    saveWorkingDraft();
+    renderChangeSummary();
+    renderEditorSummary();
+    updateDetailsButtons();
+    schedulePreview();
+  });
+  node.append(button);
 }
 
 function syncInwardRevision(editor) {
@@ -1012,8 +1107,7 @@ function syncInwardRevision(editor) {
   const current = editorInwardRow();
   const snapshot = inwardReviewSnapshot(current);
   if (!snapshot || snapshot !== inwardReviewSnapshot(editor.sourceRow)
-      || editor.linkedRequestSnapshot === undefined
-      || editor.linkedRequestSnapshot !== JSON.stringify(editorDestructionRequest() || null)) return false;
+      || !linkedRequestMatches(editor)) return false;
   editor.sourceRow = current;
   editor.workspaceRevision = app.workspaceRevision;
   editor.issuanceBlocked = false;
@@ -1068,6 +1162,7 @@ async function api(path, payload, {background = false, checkedAgain = false} = {
       throw new Error(message);
     }
     if (background) throw new Error('The local dashboard could not be reached. Click Refresh to check the connection.');
+    app.connectionLost = true;
     $('#offline-title').textContent = 'Connection lost';
     $('#offline-message').textContent = 'The app is not responding. Your saved files are safe. Check the connection, or reopen Prepare Certificates. Do not repeat creation until you have checked Saved certificates.';
     $('#reconnect').hidden = false;
@@ -1085,6 +1180,9 @@ async function api(path, payload, {background = false, checkedAgain = false} = {
   }
   if (!response.ok) {
     const error = new Error((data.error || `Request failed (${response.status}).`) + (response.status === 409 ? ' Refresh Excel and reopen the details to review the latest data. Your working draft is kept.' : ''));
+    if (response.status === 404 && data.error === 'Unknown action.') {
+      error.message = 'This dashboard is running an older version. Open Prepare Certificates.bat to load the update. This action was not started.';
+    }
     error.clientRequestEnded = path === '/api/clients/add' && data.client_request_ended === true;
     error.workspaceChanged = /files changed|Excel has changed|files have changed/i.test(error.message);
     if (error.workspaceChanged && path !== '/api/check' && !checkedAgain) {
@@ -1123,7 +1221,7 @@ async function api(path, payload, {background = false, checkedAgain = false} = {
             }
             error.message = 'Your edits are kept. The inward still matches Excel. Select Save again to continue.';
           } else if (selected) {
-            error.message = 'The selected inward changed in Excel. Your edits are still in this form. Review the latest entry before saving.';
+            error.message = inwardConflictMessage(editor);
           } else {
             error.message += ' The company list has now been refreshed. Reopen the entry to review the latest Excel details. Your entered details are kept.';
           }
@@ -2847,6 +2945,15 @@ async function pollReminderReview() {
         preview_session:$('#details-modal').open ? app.editor?.previewSession : null})});
     if (!response.ok) return;
     const result = await response.json();
+    // Resume the dashboard when its local server returns. Never replay a save,
+    // issue, deletion or cancellation after losing the original response.
+    if (app.connectionLost && !app.reconnecting && !app.stopping && !app.generationBusy
+        && !app.completionBusy && !app.entryDeletionBusy && !app.detailsBusy && !app.backupBusy
+        && !app.settingsBusy && !app.removalBusy && !app.clientBusy && !app.syncingWorkbooks
+        && Date.now() >= (app.nextReconnectAt || 0)) {
+      app.nextReconnectAt = Date.now() + 15000;
+      await reconnectDashboard();
+    }
     if (result.review_request?.id && result.review_request.id !== app.lastReminderReview) {
       app.lastReminderReview = result.review_request.id;
       app.reminderReviewPending = true;
@@ -3269,7 +3376,7 @@ function linkedHddSaveSnapshot() {
   const inward = editorInwardRow();
   const request = editorDestructionRequest();
   if (!inward || !request?.raw_details || request.record_id !== editor.recordId) return null;
-  return JSON.stringify({
+  return reviewJSON({
     inward: workbookRowPayload(inward), file: inward.file, sheet: inward.sheet, row: inward.row,
     columns: inward.column_mapping, inwardStatus: stateOf(inward), hddNumber: inward.hdd_cod_no,
     hdd: request.raw_details, hddStatus: stateOf(request), requested: request.destruction_requested,
@@ -4301,7 +4408,7 @@ async function openDetails(row = null, skipRecovery = false, startEditing = fals
         // No edits have started yet. Use the checked status and PDF metadata,
         // but never switch clients because a different inward reused the SR.
         if (matches.length !== 1 || (!isManual(row) && (current.sheet !== row.sheet
-            || JSON.stringify(workbookRowPayload(current)) !== JSON.stringify(workbookRowPayload(row))))) {
+            || reviewJSON(workbookRowPayload(current)) !== reviewJSON(workbookRowPayload(row))))) {
           toast('This entry changed during startup. Review the updated company list before opening it.', true);
           return;
         }
@@ -4592,7 +4699,7 @@ function saveWorkingDraft() {
   try {
     const {inlineEdit, summaryHosts, previewFacts, legacyDraftKey, ...savedEditor} = app.editor;
     const plant = savedEditor.sourcePlant || values.plant;
-    const original = app.state.rows.find(row => row.plant === plant && String(row.sn) === String(savedEditor.sourceSn));
+    const original = savedEditor.sourceRow || app.state.rows.find(row => row.plant === plant && String(row.sn) === String(savedEditor.sourceSn));
     localStorage.setItem(key, JSON.stringify({ version: 2, historyReset:app.state.history_reset || '', savedAt: new Date().toISOString(), values,
       workbookPath:app.settings.workbook_paths?.[plant === 'plant2' ? 1 : 0],
       originalSupplier:original?.supplier, originalDate:original?.inward_date,
@@ -4667,7 +4774,8 @@ async function restoreWorkingDraft() {
       app.editor.firstGeneration = !app.editor.issuedCertificate;
       app.editor.sourceLocation = sourceRow.location || '';
       app.editor.identityIssue = sourceChanged
-        ? 'The Excel inward changed since this draft was saved. Your draft is preserved here. Review the current Excel record before making a new certificate.'
+        ? (app.state.scan_complete === true ? inwardConflictMessage(app.editor)
+          : 'The Excel inward changed since this draft was saved. Your draft is preserved while the workbook is checked.')
         : recordIdentityIssue(sourceRow);
     }
     const workbookDraft = saved.values.source_kind === 'workbook';
@@ -5810,8 +5918,23 @@ function inwardChanges(payload) {
     .filter(change => Object.hasOwn(followupFields, change.key));
 }
 
-function confirmAction({ title, message, confirmLabel, cancelLabel = 'Cancel' }) {
+function confirmAction({ title, message, confirmLabel, cancelLabel = 'Cancel', cancellation = null }) {
   if (app.actionConfirmation) return Promise.resolve(false);
+  const options = $('#cancellation-options');
+  if (options) options.hidden = !cancellation;
+  if (options && cancellation) {
+    const release = $('#cancel-release-cod'), keep = $('#cancel-keep-pdf'), backup = $('#cancel-keep-backup');
+    $('#cancel-cod-label').textContent = cancellation.cod;
+    release.checked = false;
+    keep.checked = backup.checked = true;
+    const describe = () => {
+      $('#cancel-effect').textContent = (release.checked ? 'Reuse is allowed if no other record uses this COD.' : 'The COD stays reserved.')
+        + (keep.checked ? '' : ' The current PDF will be removed without an archive copy.')
+        + (backup.checked ? '' : ' No new register backup will be kept.');
+    };
+    release.onchange = keep.onchange = backup.onchange = describe;
+    describe();
+  }
   $('#action-confirmation-title').textContent = title;
   $('#action-confirmation-message').textContent = message;
   $('#confirm-action').textContent = confirmLabel;
@@ -5842,7 +5965,26 @@ async function cancelCertificate(row) {
   app.completionBusy = true;
   try {
     setBusy(true, 'Checking the certificate and PDF...');
-    const review = await api(endpoint, request);
+    let review;
+    try {
+      review = await api(endpoint, request);
+    } catch (error) {
+      // Only repeat the read-only review, and only for the same certificate.
+      if (!error.workspaceRecovered || app.state.scan_complete !== true || app.state.refresh_pending
+          || !app.workspaceRevision) throw error;
+      const matches = app.state.rows.filter(candidate => isManual(candidate) === manual
+        && (candidate.plant ?? null) === request.plant && (manual
+          ? candidate.record_id === request.record_id : String(candidate.sn) === request.sn));
+      const current = matches[0];
+      if (matches.length !== 1 || !canCancelCertificate(current)
+          || String(current.certificate_no) !== request.cod || templateId(current) !== request.certificate_type
+          || (manual ? reviewJSON(current) !== reviewJSON(row)
+            : inwardReviewSnapshot(current) !== inwardReviewSnapshot(row))) {
+        throw new Error('The certificate changed. Check the updated row before cancelling. No certificate was cancelled.');
+      }
+      request.expected_revision = app.workspaceRevision;
+      review = await api(endpoint, request, {checkedAgain:true});
+    }
     setBusy(false);
     if (!review.requires_confirmation || !review.review_token) throw new Error('Could not confirm which certificate to cancel.');
     const assigned = review.assignments[0];
@@ -5850,19 +5992,34 @@ async function cancelCertificate(row) {
     const source = row.plant ? labelPlant(row.plant) + ' / SN ' + (row.destruction_source?.case_id || row.sn) : 'App only';
     const approved = await confirmAction({
       title:'Cancel ' + label + ' certificate ' + request.cod + '?',
+      cancellation:review.option_tokens ? request : null,
       message:company + ' (' + source + '). Only this certificate will be marked N/A. '
-        + 'Its PDF will be archived and its COD number and date cleared from the record. '
-        + 'COD ' + request.cod + ' stays reserved. Other certificates for this inward stay unchanged.'
+        + 'Its COD and date will be cleared. Other certificates for this inward stay unchanged.'
+        + (review.option_tokens ? '' : ' The PDF will be archived and the COD reserved.')
         + (stateOf(row) === 'completed' || row.recycling_completed_pending_hdd ? ' This was marked Completed. Copies already sent cannot be recalled.' : ''),
       confirmLabel:'Cancel ' + label + ' and mark N/A', cancelLabel:'Keep certificate'});
     if (!approved) return;
-    setBusy(true,'Archiving the PDF and updating the record...');
-    const result = await api(endpoint, {...request, confirmed:true, review_token:review.review_token});
+    let token = review.review_token;
+    if (review.option_tokens && $('#cancellation-options')) {
+      request.release_unshared_cod = $('#cancel-release-cod').checked;
+      request.keep_pdf = $('#cancel-keep-pdf').checked;
+      request.keep_backup = $('#cancel-keep-backup').checked;
+      const key = [request.release_unshared_cod, request.keep_pdf, request.keep_backup].map(Number).join('');
+      token = review.option_tokens[key];
+      if (!token) throw new Error('Cancellation choices could not be verified. The certificate was kept.');
+    }
+    setBusy(true,'Updating the certificate and register...');
+    const result = await api(endpoint, {...request, confirmed:true, review_token:token});
+    if (result.requires_confirmation) {
+      throw new Error('The cancellation review expired. The certificate was kept. Select Cancel certificate to review it again.');
+    }
     if (!result.cancelled || !Array.isArray(result.state?.rows)) {
       throw new Error('Cancellation could not be confirmed. Check the record again.');
     }
     setState(result.state);
-    toast(result.state.setup_warning || (label + ' certificate ' + request.cod + ' cancelled and marked N/A. PDF archived.'),
+    toast(result.state.setup_warning || (label + ' certificate ' + request.cod + ' cancelled and marked N/A. '
+      + (result.keep_pdf === false ? 'PDF removed.' : 'PDF archived.')
+      + (result.release_unshared_cod ? ' COD released subject to duplicate checks.' : ' COD reserved.')),
       Boolean(result.state.refresh_pending));
   } catch (error) { toast(error.message,true); }
   finally { app.completionBusy = false; setBusy(false); summarize(); }
@@ -6156,7 +6313,8 @@ function showHistoryDetail(record) {
   }
   if (record.cancelled_at) {
     for (const [label,value] of [['Cancelled by',record.cancelled_operator], ['Issued', dateTimeLabel(record.completed_at)],
-      ['Archived PDF',record.cancelled_archive]]) {
+      ['COD',record.cod_released ? 'Released for reuse' : 'Reserved'],
+      ['Archived PDF',record.cancelled_archive || 'No archive copy requested']]) {
       if (!value) continue;
       const fact = element('div'); fact.append(element('dt','',label),element('dd','',value)); facts.append(fact);
     }
@@ -6272,9 +6430,11 @@ async function reconnectDashboard() {
       updateSettingsFiles(); updateReminderControls();
       $('#settings-status').textContent = 'Reconnected. Saved settings were checked; your pending changes are still here.';
     }
+    app.connectionLost = false;
+    app.nextReconnectAt = 0;
     $('#offline-screen').hidden = true;
     if ($('#connection-modal').open) $('#connection-modal').close();
-    toast('Connected. Your edits are kept. Check Saved certificates before repeating a creation.');
+    toast('Reconnected. Your edits are kept. Check the current status before repeating an action.');
   } catch { /* Never automatically retry a write after an uncertain response. */ }
   finally {
     app.reconnecting = false;
