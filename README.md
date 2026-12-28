@@ -44,7 +44,7 @@ Use **Undo N/A** to return the inward to review.
 
 The app marks Recycling N/A for these exact client names after normalizing
 case and punctuation: Bluestar, Flextronics (Logitech), Jacobs, Mac Station,
-Pro Connect, Salesforce, Service Now, Shree Nakoda, Snowflake, STT Data Centre, TJX, TJX, NBC Fashion,
+Pro Connect, Salesforce, Service Now, Shree Nakoda, Snowflake, TJX, TJX, NBC Fashion,
 and Reverse E - Commerce Pvt. Ltd. (Book My Junk). Existing issued certificates
 remain available for review. Company suggestions include names from the
 connected registers, including archived rows.

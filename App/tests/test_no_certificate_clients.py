@@ -13,7 +13,7 @@ import web_app
 
 
 NAMES = ("Salesforce", "Service Now", "Bluestar", "Flextronics (Logitech)", "Jacobs", "Mac Station", "Pro Connect",
-         "Shree Nakoda", "Snowflake", "STT Data Centre", "TJX", "TJX, NBC Fashion",
+         "Shree Nakoda", "Snowflake", "TJX", "TJX, NBC Fashion",
          "Reverse E - Commerce Pvt. Ltd. (Book My Junk)")
 
 
@@ -36,7 +36,7 @@ class NoCertificateClientsTests(AutomationTestBase):
             self.assertEqual(checked_recycling_status(batches[-2], AS_OF), 'completed')
         for name in NAMES:
             self.assertTrue(supplier_is_always_not_applicable(name.swapcase()))
-        for name in ('Salesforce Services', 'Service Now India', 'Bluestar Services', 'Flextronics'):
+        for name in ('STT Data Centre', 'Salesforce Services', 'Service Now India', 'Bluestar Services', 'Flextronics'):
             self.assertFalse(supplier_is_always_not_applicable(name))
 
     def test_suggestions_include_archive_and_only_connected_registers(self):

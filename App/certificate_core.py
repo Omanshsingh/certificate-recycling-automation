@@ -40,7 +40,7 @@ NO_CERTIFICATE_SUPPLIERS = {
     norm(name) for name in (
         "Reverse E - Commerce Pvt. Ltd. (Book My Junk)",
         "Bluestar", "Flextronics (Logitech)", "Jacobs", "Mac Station",
-        "Pro Connect", "Shree Nakoda", "Snowflake", "STT Data Centre",
+        "Pro Connect", "Shree Nakoda", "Snowflake",
         "TJX", "TJX, NBC Fashion", "Salesforce", "Service Now",
     )
 }
