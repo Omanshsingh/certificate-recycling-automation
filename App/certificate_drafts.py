@@ -171,7 +171,7 @@ def save_draft(root, plant, details, record_id=None, expected_revision=None):
 
 def _save_draft_locked(root, plant, details, data, record_id=None, *, linked_source=None):
     if supplier_is_always_not_applicable(details.get("supplier")):
-        raise ValueError("Reverse E-Commerce Pvt. Ltd. (Book My Junk) is always N/A and does not need a certificate.")
+        raise ValueError("This company is always N/A and does not need a certificate.")
     existing = _record(data, record_id)
     plant = _local_plant(existing, details, plant)
     _validate_destruction_record(existing, details, plant)
@@ -238,7 +238,7 @@ def prepare_certificate(root, plant, details, *, record_id=None, as_of=None, sou
         raise ValueError("Choose Plant 1 or Plant 2.")
     details = clean_details(details)
     if supplier_is_always_not_applicable(details.get("supplier")):
-        raise ValueError("Reverse E-Commerce Pvt. Ltd. (Book My Junk) is always N/A and does not need a certificate.")
+        raise ValueError("This company is always N/A and does not need a certificate.")
     data = read_register(root)
     existing = _record(data, record_id)
     if existing and _manual_status(existing.get('status')) == 'na':

@@ -34,7 +34,16 @@ def norm(value):
     return re.sub(r"[^a-z0-9]+", "", str(value or "").lower())
 
 
-NO_CERTIFICATE_SUPPLIERS = {"reverseecommercepvtltdbookmyjunk"}
+# Exact normalized names reviewed across both registers or confirmed by staff.
+# Add names here only after confirming the policy.
+NO_CERTIFICATE_SUPPLIERS = {
+    norm(name) for name in (
+        "Reverse E - Commerce Pvt. Ltd. (Book My Junk)",
+        "Bluestar", "Flextronics (Logitech)", "Jacobs", "Mac Station",
+        "Pro Connect", "Shree Nakoda", "Snowflake", "STT Data Centre",
+        "TJX", "TJX, NBC Fashion", "Salesforce", "Service Now",
+    )
+}
 
 
 def supplier_is_always_not_applicable(value):
@@ -487,6 +496,11 @@ def _read_batches(path):
             except ValueError as exc:
                 saved = {}
                 saved_issues.append(str(exc))
+            raw_status = text(raw[cols['issued']]) if 'issued' in cols else ''
+            recorded_cod = text(raw[cols['cod_no']]) if 'cod_no' in cols else ''
+            # Keep existing issued records visible for review and cancellation.
+            auto_na = (supplier_is_always_not_applicable(raw[cols['supplier']])
+                       and not recorded_cod and status_value(raw_status) not in {'generated', 'generated_manual', 'completed'})
             current = {
                 "case_id": case_id,
                 "_legacy_never_share": ('issued' in cols
@@ -512,13 +526,13 @@ def _read_batches(path):
                 "cod_no": read_cell_text("cod_no", raw[cols["cod_no"]], excel_row) if "cod_no" in cols else "",
                 "cod_date": (excel_date(raw[cols['cod_date']], epoch, parse_date) or raw[cols['cod_date']]) if 'cod_date' in cols else None,
                 "excel_status": text(raw[cols["issued"]]) if "issued" in cols else "",
-                "issued": ("N/A" if supplier_is_always_not_applicable(raw[cols["supplier"]])
+                "issued": ("N/A" if auto_na
                            else text(raw[cols["issued"]]) if "issued" in cols else ""),
                 "_recycling_status": (
                     saved.get('_recycling_status', text(raw[cols['issued']]) if 'issued' in cols else '')
                     if (saved.get('_aggregate_status') and 'issued' in cols
                         and status_value(raw[cols['issued']]) == status_value(saved.get('_aggregate_status')))
-                    else ("N/A" if supplier_is_always_not_applicable(raw[cols["supplier"]])
+                    else ("N/A" if auto_na
                           else text(raw[cols["issued"]]) if "issued" in cols else "")),
                 "_aggregate_status": saved.get('_aggregate_status'),
                 "source_sheet": sheet_name,
@@ -778,9 +792,11 @@ def recycling_issuance_issues(batch, as_of=None):
 
 def checked_recycling_status(batch, as_of=None):
     """Reclassify only pending work using the current, saved inward details."""
-    if supplier_is_always_not_applicable(batch.get('supplier')):
-        return 'na'
     state = effective_certificate_status(batch)
+    if state in {'generated', 'generated_manual', 'completed'}:
+        return state
+    if supplier_is_always_not_applicable(batch.get('supplier')):
+        return 'alert' if text(batch.get('cod_no')) else 'na'
     if state in {'blank', 'ready', 'alert'}:
         return ('ready' if inward_details_complete(batch, as_of)
                 and not recycling_issuance_issues(batch, as_of) else 'alert')

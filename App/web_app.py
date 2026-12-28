@@ -6,6 +6,8 @@ from datetime import date, datetime
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+from functools import lru_cache
+from contextlib import closing
 import json
 import argparse
 import copy
@@ -1000,6 +1002,31 @@ def disconnected_workbook_state(inventory=None):
             'history_reset': json.loads(reset_path.read_text(encoding='utf-8')).get('id', '') if reset_path.exists() else ''}
 
 
+@lru_cache(maxsize=8)
+def _register_client_names(path, signature):
+    from register_reader import load_workbook
+    from certificate_core import select_register
+    with closing(load_workbook(path, read_only=True, data_only=True)) as book:
+        sheet, header, cols = select_register(book)
+        return tuple(str(row[0]).strip() for row in sheet.iter_rows(
+            min_row=header + 1, min_col=cols['supplier'] + 1, max_col=cols['supplier'] + 1,
+            values_only=True) if row[0] is not None and str(row[0]).strip())
+
+
+def connected_client_names(slots):
+    names = {}
+    for path in slots:
+        if path is None:
+            continue
+        try:
+            for name in _register_client_names(str(path), file_signature(path)):
+                names.setdefault(name.casefold(), name)
+        except (OSError, ValueError, BadZipFile, InvalidFileException):
+            # Suggestions are optional when a register is temporarily unavailable.
+            continue
+    return sorted(names.values(), key=str.casefold)
+
+
 def workspace_state(recheck_obsolete=True, inventory=None, *, record_added_times=False):
     refresh_pending = False
     try:
@@ -1063,6 +1090,7 @@ def workspace_state(recheck_obsolete=True, inventory=None, *, record_added_times
         report['refresh_pending'] = True
     attach_client_added_times(rows, scan_complete=report.get('scan_complete') is True and not refresh_pending,
                               persist=record_added_times)
+    report['client_name_suggestions'] = connected_client_names(slots)
     return workbook_display_scope(report, slots)
 
 

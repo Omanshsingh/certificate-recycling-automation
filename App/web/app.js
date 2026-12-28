@@ -5754,8 +5754,10 @@ function wireFieldSuggestions(field) {
     if (input.disabled || input.readOnly) return;
     const query = normalize(input.value);
     const matches = new Map();
-    for (const row of app.state.rows) {
-      const value = String(row[field] ?? row.raw_details?.[field] ?? '').trim();
+    const values = app.state.rows.map(row => row[field] ?? row.raw_details?.[field] ?? '');
+    if (field === 'supplier') values.push(...(app.state.client_name_suggestions || []));
+    for (const raw of values) {
+      const value = String(raw).trim();
       const key = normalize(value);
       if (key && key.includes(query) && value.length <= input.maxLength && !matches.has(key)) {
         matches.set(key, value);

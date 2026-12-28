@@ -4999,3 +4999,15 @@ test('Company and weight slip suggestions use current rows, deduplicate and allo
     assert.equal(list.hidden, true);
   }
 });
+
+test('Client suggestions include archived names from connected registers', () => {
+  const h = harness();
+  h.ui.wire();
+  const input = h.controls.get('#supplier'), list = h.controls.get('#supplier-suggestions');
+  input.maxLength = 500;
+  h.ui.app.state.rows = [{supplier:'Current Example'}];
+  h.ui.app.state.client_name_suggestions = ['Archived Example', 'Current Example'];
+  input.value = 'Example';
+  input.dispatch('focus');
+  assert.deepEqual(list.children.map(option => option.textContent), ['Archived Example', 'Current Example']);
+});

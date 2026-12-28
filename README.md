@@ -37,6 +37,13 @@ status reflects the remaining work. Copies already sent cannot be recalled.
 The cancelled number stays reserved. **Undo N/A** lets you issue a new
 certificate with a new number.
 
+The app marks Recycling N/A for these exact client names after normalizing
+case and punctuation: Bluestar, Flextronics (Logitech), Jacobs, Mac Station,
+Pro Connect, Salesforce, Service Now, Shree Nakoda, Snowflake, STT Data Centre, TJX, TJX, NBC Fashion,
+and Reverse E - Commerce Pvt. Ltd. (Book My Junk). Existing issued certificates
+remain available for review. Company suggestions include names from the
+connected registers, including archived rows.
+
 The [stability plan](App/docs/STABILITY_PLAN.md) describes the longer-term local
 record store and reconciliation design that supports continued manual Excel edits.
 
